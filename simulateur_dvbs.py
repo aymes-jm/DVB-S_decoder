@@ -1,0 +1,187 @@
+"""
+Simulateur DVB-S conforme à EN 300 421 (nouvelle API CommPy >= 1.0).
+
+Chaîne d'émission :
+    TS (multi-trames de 8 paquets)
+    -> Embrouillage PRBS + inversion 0x47/0xB8 au premier paquet de trame
+    -> RS(204,188)
+    -> Entrelacement convolutif I=12, M=17
+    -> Codage convolutif K=7 (171,133)
+    -> Décalage aléatoire global (0..7 bits) dans le flux codé
+    -> Modulation QPSK avec rotation de phase aléatoire (0/90/180/270)
+    -> Bruit blanc gaussien
+
+Les symboles produits sont ceux à l'instant de décision : le filtrage SRRC
+et la synchronisation de rythme sont supposés déjà réalisés en amont.
+"""
+
+import numpy as np
+from reedsolo import RSCodec
+from commpy import Trellis, ConvolutionalEncoder
+
+TS_PACKET_SIZE = 188
+RS_PACKET_SIZE = 204
+SYNC_BYTE = 0x47
+INVERTED_SYNC = 0xB8
+INTERLEAVER_DEPTH = 12
+INTERLEAVER_M = 17
+DEINT_DELAY = INTERLEAVER_DEPTH * (INTERLEAVER_DEPTH - 1) * INTERLEAVER_M
+PRBS_INIT = 0b100101010000000
+
+trellis = Trellis(constraint_length=7, generators=(0o171, 0o133))
+encoder = ConvolutionalEncoder(trellis)
+rs_codec = RSCodec(16, nsize=204, fcr=0, prim=0x11d, generator=2, c_exp=8)
+
+
+def generate_ts_packets(num_frames=10):
+    """Génère num_frames × 8 paquets TS avec sync byte 0x47."""
+    packets = []
+    for f in range(num_frames):
+        for p in range(8):
+            header = bytes([SYNC_BYTE, 0x00, 0x10 + p])
+            payload = np.random.bytes(TS_PACKET_SIZE - 3)
+            packets.append(header + payload)
+    return b''.join(packets)
+
+
+def dvbs_scramble(data: bytes) -> bytes:
+    """
+    Embrouillage DVB-S (Energy Dispersal).
+    - PRBS 1 + X^14 + X^15, init 100101010000000
+    - Réinitialisation au premier paquet de chaque groupe de 8
+    - L'octet de synchronisation du premier paquet de chaque groupe de 8
+      est inversé 0x47 -> 0xB8, et n'est jamais brouillé
+    """
+    TS = TS_PACKET_SIZE
+    out = bytearray(data)
+    state = PRBS_INIT
+    for pkt_start in range(0, len(out) - TS + 1, TS):
+        if (pkt_start // TS) % 8 == 0:
+            state = PRBS_INIT
+            if out[pkt_start] == SYNC_BYTE:
+                out[pkt_start] = INVERTED_SYNC
+        for j in range(1, TS):
+            idx = pkt_start + j
+            if idx >= len(out):
+                break
+            mask = 0
+            for bit in range(7, -1, -1):
+                fb = ((state >> 13) ^ (state >> 14)) & 1
+                state = ((state << 1) | fb) & 0x7FFF
+                mask |= (fb << bit)
+            out[idx] ^= mask
+    return bytes(out)
+
+
+def rs_encode(data: bytes) -> bytes:
+    """RS(204,188) paquet par paquet."""
+    encoded = bytearray()
+    for i in range(0, len(data) - TS_PACKET_SIZE + 1, TS_PACKET_SIZE):
+        encoded.extend(rs_codec.encode(data[i:i+TS_PACKET_SIZE]))
+    return bytes(encoded)
+
+
+def convolutional_interleave(data: bytes, flush: bool = True) -> bytes:
+    """
+    Entrelacement convolutif DVB-S (I=12, M=17).
+
+    `flush=True` ajoute DEINT_DELAY octets nuls en entrée : sans cela, les
+    derniers octets restent bloqués dans les FIFO et ne sont jamais émis.
+    """
+    if flush:
+        data = data + bytes(DEINT_DELAY)
+    num_bytes = len(data)
+    output = bytearray(num_bytes)
+    fifos = [bytearray() for _ in range(INTERLEAVER_DEPTH)]
+    branch_delays = [j * INTERLEAVER_M for j in range(INTERLEAVER_DEPTH)]
+    for idx in range(num_bytes):
+        branch = idx % INTERLEAVER_DEPTH
+        fifos[branch].append(data[idx])
+        if len(fifos[branch]) > branch_delays[branch]:
+            output[idx] = fifos[branch].pop(0)
+        else:
+            output[idx] = 0
+    return bytes(output)
+
+
+def conv_encode_bits(bits):
+    """Encodage convolutif rendement 1/2."""
+    codeword, _ = encoder.encode(bits, terminate=False)
+    return codeword
+
+
+def qpsk_modulate(bits, phase_deg=0.0):
+    """Modulation QPSK avec rotation de phase appliquée."""
+    symbols = []
+    rot = np.exp(1j * np.deg2rad(phase_deg))
+    for i in range(0, len(bits) - 1, 2):
+        b0, b1 = bits[i], bits[i+1]
+        if b0 == 0 and b1 == 0: s = 1+1j
+        elif b0 == 0 and b1 == 1: s = -1+1j
+        elif b0 == 1 and b1 == 1: s = -1-1j
+        else: s = 1-1j
+        symbols.append(s * rot)
+    return np.array(symbols)
+
+
+def add_noise(symbols, snr_db):
+    sig_power = np.mean(np.abs(symbols)**2)
+    noise_power = sig_power / (10**(snr_db / 10))
+    noise = np.sqrt(noise_power/2) * (np.random.randn(len(symbols)) + 1j*np.random.randn(len(symbols)))
+    return symbols + noise
+
+
+def save_iq(filename, symbols):
+    interleaved = np.empty(2 * len(symbols), dtype=np.float32)
+    interleaved[0::2] = symbols.real
+    interleaved[1::2] = symbols.imag
+    interleaved.tofile(filename)
+
+
+def full_tx_chain(ts_bytes, phase_deg, bit_shift, snr_db, seed):
+    """
+    Chaîne d'émission complète.
+
+    Le décalage `bit_shift` (0..7) est appliqué APRÈS l'encodage convolutif :
+    il modélise un flux codé reçu sans alignement connu, ce que le récepteur
+    doit retrouver par recherche. Il couvre à la fois l'alignement d'octet
+    et la parité des paires du code 1/2.
+    """
+    np.random.seed(seed)
+    scrambled = dvbs_scramble(ts_bytes)
+    rs_data = rs_encode(scrambled)
+    interleaved = convolutional_interleave(rs_data, flush=True)
+    bits = np.unpackbits(np.frombuffer(interleaved, dtype=np.uint8))
+
+    coded_bits = conv_encode_bits(bits)
+
+    if bit_shift > 0:
+        prefix = np.random.randint(0, 2, bit_shift).astype(np.uint8)
+        coded_bits = np.concatenate([prefix, coded_bits])
+
+    symbols = qpsk_modulate(coded_bits, phase_deg=phase_deg)
+    return add_noise(symbols, snr_db)
+
+
+if __name__ == "__main__":
+    np.random.seed(42)
+
+    # === Cas valide ===
+    ts_data = generate_ts_packets(num_frames=10)  # 80 paquets
+    print(f"TS brut : {len(ts_data)} octets ({len(ts_data)//188} paquets)")
+
+    phase = int(np.random.choice([0, 90, 180, 270]))
+    bit_shift = int(np.random.randint(0, 8))
+    print(f"Paramètres aléatoires : phase={phase}°, bit_shift={bit_shift}")
+
+    noisy = full_tx_chain(ts_data, phase, bit_shift, snr_db=8.0, seed=1)
+    save_iq("signal_dvbs_valide.bin", noisy)
+    print(f"Fichier signal_dvbs_valide.bin généré ({len(noisy)} symboles)")
+
+    # === Cas invalide (données aléatoires, pas de TS) ===
+    random_bytes = np.random.bytes(len(ts_data))
+    phase2 = int(np.random.choice([0, 90, 180, 270]))
+    bit_shift2 = int(np.random.randint(0, 8))
+    noisy_rand = full_tx_chain(random_bytes, phase2, bit_shift2, snr_db=8.0, seed=2)
+    save_iq("signal_dvbs_invalide.bin", noisy_rand)
+    print("Fichier signal_dvbs_invalide.bin généré")
