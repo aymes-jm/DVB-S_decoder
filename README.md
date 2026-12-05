@@ -103,16 +103,18 @@ Le détecteur écrit le flux extrait dans `<nom>_extrait.ts`.
 .venv/bin/python test_detection_dvbs.py
 ```
 
-Les tests couvrent :
+Chaque type de décodeur est testé sur **10 cas** aléatoires déterministes :
 
-1. la réciprocité du mapping QPSK Gray pour les 4 phases ;
-2. l’entrelacement/désentrelacement avec flush ;
-3. l’égalité bit-à-bit entre le Viterbi Numba et celui de `commpy` ;
-4. le préfiltrage : phase et décalage exacts retrouvés ;
-5. la récupération complète à paramètres connus (4 phases × 4 décalages) ;
-6. la détection du fichier valide et le repli sur le balayage complet ;
-7. le rejet du signal invalide ;
-8. le bout en bout via la CLI, avec égalité octet-à-octet du TS source.
+1. démodulateur QPSK (réciprocité du mapping Gray, 4 phases) ;
+2. décodeurs Viterbi Numba **et** `commpy` (bits identiques, message retrouvé) ;
+3. désentrelaceur convolutif (10 longueurs/paquets différents) ;
+4. décodeur Reed-Solomon RS(204,188) avec 0 à 8 octets erronés par paquet ;
+5. désembrouilleur DVB-S (PRBS + `0xB8` → `0x47`) ;
+6. détecteur complet sur 10 signaux DVB-S synthétiques (phases/décalages variés) ;
+7. **10 cas de QPSK valide non DVB-S** qui doivent être rejetés.
+
+S’y ajoute le bout en bout via la CLI : détection du fichier valide, égalité
+octet-à-octet avec le TS source, et rejet du fichier invalide.
 
 ## Notes
 

@@ -377,10 +377,8 @@ def _scan_candidates(symbols, candidates, verbose=False):
     return best
 
 
-def detect(filename, verbose=True, screening=True):
-    if verbose:
-        print(f"Lecture de {filename}...")
-    symbols = read_iq(filename)
+def detect_symbols(symbols, verbose=True, screening=True):
+    """Détecte un flux TS à partir de symboles IQ déjà en mémoire."""
     if verbose:
         print(f"  {len(symbols)} symboles IQ")
 
@@ -408,6 +406,13 @@ def detect(filename, verbose=True, screening=True):
         best = _scan_candidates(symbols, ALL_HYPOTHESES, verbose)
 
     return best
+
+
+def detect(filename, verbose=True, screening=True):
+    """Détecte un flux TS à partir d'un fichier de symboles IQ."""
+    if verbose:
+        print(f"Lecture de {filename}...")
+    return detect_symbols(read_iq(filename), verbose=verbose, screening=screening)
 
 
 def extract_ts(best):

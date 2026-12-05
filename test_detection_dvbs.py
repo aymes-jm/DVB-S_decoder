@@ -1,5 +1,17 @@
 """
-Tests unitaires et de bout en bout du détecteur DVB-S.
+Tests du détecteur DVB-S.
+
+Chaque type de décodeur est testé sur 10 cas aléatoires déterministes :
+
+    1. démodulateur QPSK ;
+    2. décodeur Viterbi, versions Numba et commpy ;
+    3. désentrelaceur convolutif ;
+    4. décodeur Reed-Solomon RS(204,188) ;
+    5. désembrouilleur DVB-S (PRBS + 0xB8 -> 0x47) ;
+    6. détecteur complet (10 signaux DVB-S synthétiques).
+
+S'y ajoutent 10 cas de QPSK valide **non DVB-S** qui doivent être rejetés,
+et un test de bout en bout via la ligne de commande.
 
 Hypothèse du détecteur : les symboles IQ sont déjà synchronisés et filtrés
 SRRC ; ils correspondent au symbole à l'instant de décision.
@@ -17,6 +29,12 @@ import simulateur_dvbs as sim
 ROOT = Path(__file__).resolve().parent
 VALID = "signal_dvbs_valide.bin"
 INVALID = "signal_dvbs_invalide.bin"
+N_CASES = 10
+
+
+def _require(condition, message):
+    if not condition:
+        raise AssertionError(message)
 
 
 def _run_detector(filename):
@@ -28,142 +46,179 @@ def _run_detector(filename):
     )
 
 
-def _ensure_signals():
-    """Génère les fixtures si elles manquent (simulateur déterministe)."""
-    if (ROOT / VALID).exists() and (ROOT / INVALID).exists():
-        return
-    result = subprocess.run(
-        [sys.executable, str(ROOT / "simulateur_dvbs.py")],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-    )
-    if result.returncode != 0:
-        raise AssertionError(f"simulateur en échec :\n{result.stderr}")
-
-
-def test_qpsk_demodulation():
-    """Le mapping QPSK Gray du modulateur doit être inversé par le démodulateur."""
-    rng = np.random.default_rng(1234)
-    bits = rng.integers(0, 2, 4096, dtype=np.uint8)
-    for phase in (0, 90, 180, 270):
+# ---------------------------------------------------------------------------
+# 1. Démodulateur QPSK : 10 cas
+# ---------------------------------------------------------------------------
+def test_qpsk_decoder_cases():
+    rng = np.random.default_rng(20241205)
+    for case in range(N_CASES):
+        n_bits = 2 * int(rng.integers(512, 4096))
+        bits = rng.integers(0, 2, n_bits, dtype=np.uint8)
+        phase = int(rng.choice(det.PHASES))
         symbols = sim.qpsk_modulate(bits, phase_deg=phase)
         recovered = det.qpsk_demodulate(symbols, phase_deg=phase)
-        if not np.array_equal(recovered, bits):
-            raise AssertionError(f"QPSK non réciproque pour phase={phase}°")
+        _require(np.array_equal(recovered, bits),
+                 f"cas {case + 1}/{N_CASES} : QPSK non réciproque "
+                 f"(phase={phase}°)")
 
 
-def test_interleaver_roundtrip():
-    """Entrelacement puis désentrelacement avec flush doit restituer les données."""
-    rng = np.random.default_rng(42)
-    data = rng.integers(0, 256, 8192, dtype=np.uint8).tobytes()
-    interleaved = sim.convolutional_interleave(data, flush=True)
-    deinterleaved = det.convolutional_deinterleave(interleaved, flush=True)
-    delay = sim.DEINT_DELAY
-    recovered = deinterleaved[delay:delay + len(data)]
-    if recovered != data:
-        raise AssertionError("entrelacement/désentrelacement non réciproque")
+# ---------------------------------------------------------------------------
+# 2. Décodeurs Viterbi : 10 cas (Numba + commpy)
+# ---------------------------------------------------------------------------
+def test_viterbi_decoder_cases():
+    rng = np.random.default_rng(4242)
+    for case in range(N_CASES):
+        n_bits = int(rng.integers(1000, 5000))
+        message = rng.integers(0, 2, n_bits, dtype=np.uint8)
+        coded = sim.conv_encode_bits(message)
 
+        decoded = det.viterbi_hard(coded)
+        keep = n_bits - det.trellis.memory
+        _require(np.array_equal(decoded[:keep], message[:keep]),
+                 f"cas {case + 1}/{N_CASES} : Viterbi Numba incorrect")
 
-def test_known_parameters_recovery():
-    """Avec les vrais paramètres, le détecteur doit restituer tout le TS."""
-    np.random.seed(42)
-    source_ts = sim.generate_ts_packets(2)  # 16 paquets
-    n_packets = len(source_ts) // sim.TS_PACKET_SIZE
-    for phase in (0, 90, 180, 270):
-        for bit_shift in (0, 1, 5, 7):
-            symbols = sim.full_tx_chain(
-                source_ts, phase, bit_shift, snr_db=8.0, seed=7
+        if det.NUMBA_AVAILABLE:
+            reference = det.viterbi_decode(
+                det.trellis, coded, mode="hard", terminated=False
             )
-            decoded, start, chain, _ = det.decode_chain(symbols, phase, bit_shift)
-            if decoded is None:
-                raise AssertionError(
-                    f"décodage nul (phase={phase}°, shift={bit_shift})"
-                )
-            if chain != n_packets:
-                raise AssertionError(
-                    f"chaîne={chain}, attendu={n_packets} "
-                    f"(phase={phase}°, shift={bit_shift})"
-                )
-            ts = det.extract_ts(
-                {"decoded": decoded, "start": start, "score": chain}
+            _require(np.array_equal(decoded, reference),
+                     f"cas {case + 1}/{N_CASES} : Numba != commpy")
+        else:
+            reference = det.viterbi_decode(
+                det.trellis, coded, mode="hard", terminated=False
             )
-            if ts != source_ts:
-                raise AssertionError(
-                    f"TS extrait différent (phase={phase}°, shift={bit_shift})"
-                )
+            _require(np.array_equal(decoded, reference),
+                     f"cas {case + 1}/{N_CASES} : Viterbi commpy incorrect")
 
 
-def test_fast_viterbi_matches_commpy():
-    """Le Viterbi Numba doit produire exactement la sortie de commpy."""
-    if not det.NUMBA_AVAILABLE:
-        print("  (numba absent : test ignoré)")
-        return
-    rng = np.random.default_rng(1234)
-    bits = rng.integers(0, 2, 20000, dtype=np.uint8)
-    fast = det.viterbi_hard(bits)
-    reference = det.viterbi_decode(
-        det.trellis, bits, mode="hard", terminated=False
-    )
-    if not np.array_equal(fast, reference):
-        raise AssertionError("sorties Viterbi Numba/commpy différentes")
+# ---------------------------------------------------------------------------
+# 3. Désentrelaceur convolutif : 10 cas
+# ---------------------------------------------------------------------------
+def test_deinterleaver_cases():
+    rng = np.random.default_rng(17)
+    for case in range(N_CASES):
+        n_packets = int(rng.integers(4, 20))
+        data = rng.integers(
+            0, 256, n_packets * det.RS_PACKET_SIZE, dtype=np.uint8
+        ).tobytes()
+        interleaved = sim.convolutional_interleave(data, flush=True)
+        deinterleaved = det.convolutional_deinterleave(interleaved, flush=True)
+        delay = sim.DEINT_DELAY
+        _require(deinterleaved[delay:delay + len(data)] == data,
+                 f"cas {case + 1}/{N_CASES} : entrelacement non réciproque")
 
 
-def test_prefix_screening():
-    """Le préfiltrage doit retrouver la phase et le décalage exacts."""
+# ---------------------------------------------------------------------------
+# 4. Décodeur Reed-Solomon : 10 cas, 0 à 8 octets erronés par paquet
+# ---------------------------------------------------------------------------
+def test_reed_solomon_cases():
+    rng = np.random.default_rng(2718)
+    for case in range(N_CASES):
+        n_packets = int(rng.integers(2, 6))
+        message = rng.integers(
+            0, 256, n_packets * det.TS_PACKET_SIZE, dtype=np.uint8
+        ).tobytes()
+        coded = bytearray(sim.rs_encode(message))
+
+        n_errors = int(rng.integers(0, 9))  # capacité RS : t = 8
+        for packet in range(n_packets):
+            if n_errors == 0:
+                continue
+            positions = rng.choice(det.RS_PACKET_SIZE, n_errors, replace=False)
+            for pos in positions:
+                index = packet * det.RS_PACKET_SIZE + int(pos)
+                coded[index] ^= int(rng.integers(1, 256))
+
+        decoded = det.rs_decode(bytes(coded))
+        _require(decoded == message,
+                 f"cas {case + 1}/{N_CASES} : RS non corrigé "
+                 f"({n_errors} erreurs/paquet)")
+
+
+# ---------------------------------------------------------------------------
+# 5. Désembrouilleur DVB-S : 10 cas
+# ---------------------------------------------------------------------------
+def test_descrambler_cases():
+    rng = np.random.default_rng(31415)
+    for case in range(N_CASES):
+        n_packets = 8 * int(rng.integers(1, 4))
+        data = bytearray(rng.integers(
+            0, 256, n_packets * det.TS_PACKET_SIZE, dtype=np.uint8
+        ).tobytes())
+        for packet in range(n_packets):
+            data[packet * det.TS_PACKET_SIZE] = det.SYNC_BYTE
+        data = bytes(data)
+
+        scrambled = sim.dvbs_scramble(data)
+        _require(det.dvbs_descramble(scrambled) == data,
+                 f"cas {case + 1}/{N_CASES} : désembrouillage non réciproque")
+
+
+# ---------------------------------------------------------------------------
+# 6. Détecteur complet : 10 signaux DVB-S
+# ---------------------------------------------------------------------------
+def test_detector_cases():
     np.random.seed(42)
-    source = sim.generate_ts_packets(2)
-    for phase, shift in ((0, 0), (90, 1), (180, 5), (270, 7)):
-        symbols = sim.full_tx_chain(source, phase, shift, snr_db=8.0, seed=7)
-        scores = det.prefix_sync_scores(symbols)
-        if not scores:
-            raise AssertionError(f"préfiltrage vide (phase={phase}°)")
-        n_sync, run, found_phase, found_shift = scores[0]
-        if (found_phase, found_shift) != (phase, shift):
-            raise AssertionError(
-                f"préfiltrage -> phase={found_phase}°, shift={found_shift} "
-                f"au lieu de {phase}°, {shift}"
-            )
-        if n_sync < det.PREFIX_PACKETS - 1:
-            raise AssertionError(
-                f"score de sync trop faible : {n_sync}/{det.PREFIX_PACKETS}"
-            )
+    source = sim.generate_ts_packets(2)  # 16 paquets
+    n_packets = len(source) // det.TS_PACKET_SIZE
+
+    last_symbols = None
+    last_phase = last_shift = None
+    for case in range(N_CASES):
+        phase = det.PHASES[case % len(det.PHASES)]
+        shift = case % 8
+        symbols = sim.full_tx_chain(
+            source, phase, shift, snr_db=8.0, seed=100 + case
+        )
+        best = det.detect_symbols(symbols, verbose=False)
+        _require(best["score"] == n_packets,
+                 f"cas {case + 1}/{N_CASES} : chaîne={best['score']}, "
+                 f"attendu={n_packets}")
+        _require((best["phase"], best["bit_shift"]) == (phase, shift),
+                 f"cas {case + 1}/{N_CASES} : phase/shift="
+                 f"{best['phase']}/{best['bit_shift']}, attendu {phase}/{shift}")
+        _require(det.extract_ts(best) == source,
+                 f"cas {case + 1}/{N_CASES} : TS extrait différent")
+        last_symbols, last_phase, last_shift = symbols, phase, shift
+
+    # Le balayage complet doit donner le même résultat que le préfiltrage.
+    best_full = det.detect_symbols(last_symbols, verbose=False, screening=False)
+    _require((best_full["score"], best_full["phase"], best_full["bit_shift"])
+             == (n_packets, last_phase, last_shift),
+             "repli balayage complet : résultat différent du préfiltrage")
+    _require(det.extract_ts(best_full) == source,
+             "repli balayage complet : TS extrait différent")
 
 
-def test_detect_valid_file():
-    """Détection directe du fichier valide, TS identique octet-à-octet."""
-    _ensure_signals()
-    best = det.detect(str(ROOT / VALID), verbose=False)
-    if best["score"] != 80:
-        raise AssertionError(f"chaîne={best['score']}, attendu 80")
-    ts = det.extract_ts(best)
-    np.random.seed(42)
-    if ts != sim.generate_ts_packets(10):
-        raise AssertionError("TS extrait différent du TS source")
+# ---------------------------------------------------------------------------
+# 7. QPSK valide non DVB-S : 10 cas qui doivent être rejetés
+# ---------------------------------------------------------------------------
+def test_non_dvbs_qpsk_cases():
+    for case in range(N_CASES):
+        phase = det.PHASES[case % len(det.PHASES)]
+        shift = case % 8
+
+        np.random.seed(9000 + case)
+        prefix = np.random.randint(0, 2, shift, dtype=np.uint8)
+        payload = np.random.randint(0, 2, 2 * 40000, dtype=np.uint8)
+        bits = np.concatenate([prefix, payload])
+        if len(bits) % 2:
+            bits = np.concatenate([bits, np.zeros(1, dtype=np.uint8)])
+
+        symbols = sim.qpsk_modulate(bits, phase_deg=phase)
+        symbols = sim.add_noise(symbols, snr_db=8.0)
+
+        best = det.detect_symbols(symbols, verbose=False)
+        _require(best["score"] < det.MIN_CONSECUTIVE,
+                 f"cas {case + 1}/{N_CASES} : faux positif QPSK non DVB-S "
+                 f"(score={best['score']}, phase={phase}, shift={shift})")
 
 
-def test_full_scan_fallback():
-    """Le balayage complet (sans préfiltrage) doit donner le même résultat."""
-    _ensure_signals()
-    best = det.detect(str(ROOT / VALID), verbose=False, screening=False)
-    if best["score"] != 80:
-        raise AssertionError(f"chaîne={best['score']}, attendu 80")
-    ts = det.extract_ts(best)
-    np.random.seed(42)
-    if ts != sim.generate_ts_packets(10):
-        raise AssertionError("TS extrait différent du TS source")
-
-
-def test_invalid_rejected():
-    """Le signal aléatoire doit rester rejeté par le chemin rapide."""
-    _ensure_signals()
-    best = det.detect(str(ROOT / INVALID), verbose=False)
-    if best["score"] >= det.MIN_CONSECUTIVE:
-        raise AssertionError(f"faux positif : chaîne={best['score']}")
-
-
-def test_end_to_end():
-    """Génération des signaux, détection CLI et comparaison du TS extrait."""
+# ---------------------------------------------------------------------------
+# 8. Bout en bout par la ligne de commande
+# ---------------------------------------------------------------------------
+def test_end_to_end_cli():
+    """Génération des fixtures, détection CLI et comparaison du TS extrait."""
     for name in (VALID, INVALID):
         out = ROOT / (Path(name).stem + "_extrait.ts")
         if out.exists():
@@ -202,27 +257,36 @@ def test_end_to_end():
     # --- Cas invalide ---
     result = _run_detector(INVALID)
     if "Flux MPEG-TS DÉTECTÉ" in result.stdout:
-        raise AssertionError(f"faux positif sur données aléatoires :\n{result.stdout}")
+        raise AssertionError(
+            f"faux positif sur données aléatoires :\n{result.stdout}"
+        )
 
 
 def run_tests():
     tests = [
-        ("démodulation QPSK (mapping Gray)", test_qpsk_demodulation),
-        ("entrelaceur/désentrelaceur", test_interleaver_roundtrip),
-        ("Viterbi Numba == commpy", test_fast_viterbi_matches_commpy),
-        ("préfiltrage des 32 hypothèses", test_prefix_screening),
-        ("récupération à paramètres connus", test_known_parameters_recovery),
-        ("détection du fichier valide", test_detect_valid_file),
-        ("repli balayage complet", test_full_scan_fallback),
-        ("rejet du signal invalide", test_invalid_rejected),
-        ("bout en bout (valide + invalide)", test_end_to_end),
+        (f"démodulateur QPSK ({N_CASES} cas)",
+         test_qpsk_decoder_cases, N_CASES),
+        (f"décodeurs Viterbi Numba/commpy ({N_CASES} cas)",
+         test_viterbi_decoder_cases, N_CASES),
+        (f"désentrelaceur ({N_CASES} cas)",
+         test_deinterleaver_cases, N_CASES),
+        (f"décodeur Reed-Solomon ({N_CASES} cas)",
+         test_reed_solomon_cases, N_CASES),
+        (f"désembrouilleur DVB-S ({N_CASES} cas)",
+         test_descrambler_cases, N_CASES),
+        (f"détecteur complet ({N_CASES} cas)",
+         test_detector_cases, N_CASES),
+        (f"QPSK non DVB-S rejeté ({N_CASES} cas)",
+         test_non_dvbs_qpsk_cases, N_CASES),
+        ("bout en bout CLI (valide + invalide)", test_end_to_end_cli, None),
     ]
     passed = 0
-    for name, fn in tests:
+    for name, fn, cases in tests:
         print(f"\n--- {name} ---")
         try:
             fn()
-            print("✅ SUCCÈS")
+            suffix = f" ({cases}/{cases} cas)" if cases else ""
+            print(f"✅ SUCCÈS{suffix}")
             passed += 1
         except Exception as exc:
             print(f"❌ ÉCHEC : {exc}")
