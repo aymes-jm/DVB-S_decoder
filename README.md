@@ -111,15 +111,22 @@ Chaque type de décodeur est testé sur **10 cas** aléatoires déterministes :
 4. décodeur Reed-Solomon RS(204,188) avec 0 à 8 octets erronés par paquet ;
 5. désembrouilleur DVB-S (PRBS + `0xB8` → `0x47`) ;
 6. détecteur complet sur 10 signaux DVB-S synthétiques (phases/décalages variés) ;
-7. **10 cas de QPSK valide non DVB-S** qui doivent être rejetés.
+7. les **32 hypothèses de codage** (4 phases × 8 décalages), une par une ;
+8. **10 cas de QPSK valide non DVB-S** qui doivent être rejetés.
 
 S’y ajoute le bout en bout via la CLI : détection du fichier valide, égalité
 octet-à-octet avec le TS source, et rejet du fichier invalide.
 
-Le script termine par une **matrice de confusion** de la détection (DVB-S
-présent / absent) agrégée sur les 22 cas de détection : 10 signaux DVB-S
-synthétiques, 10 QPSK non DVB-S, plus les fixtures valide et invalide. Elle
-affiche TP, TN, FP, FN, l’exactitude, la précision et le rappel.
+Le script termine par une **matrice de confusion multi-classes** :
+
+- **lignes** = hypothèse réelle (les 32 couples phase/décalage, plus `AUCUNE`) ;
+- **colonnes** = hypothèse prédite (les 32 couples, plus `R` pour un rejet) ;
+- diagonale = hypothèse correctement retrouvée ; `AUCUNE → R` = non DVB-S
+  correctement rejeté.
+
+Elle est agrégée sur 54 décisions : 10 détections synthétiques, 32 hypothèses
+balayées, 10 QPSK non DVB-S, et les fixtures valide/invalide de la CLI.
+L’exactitude, la précision et le rappel binaires sont affichés en dessous.
 
 ## Notes
 
