@@ -8,15 +8,15 @@ Chaque type de décodeur est testé sur 10 cas aléatoires déterministes :
     3. désentrelaceur convolutif ;
     4. décodeur Reed-Solomon RS(204,188) ;
     5. désembrouilleur DVB-S (PRBS + 0xB8 -> 0x47) ;
-    6. détecteur complet (10 signaux DVB-S synthétiques).
+    6. détecteur complet (10 signaux DVB-S au rendement 1/2).
 
-Les 32 hypothèses de codage (4 phases x 8 décalages) sont balayées une par
-une. S'y ajoutent 10 cas de QPSK valide **non DVB-S** qui doivent être
+Les 5 rendements de codage DVB-S (1/2, 2/3, 3/4, 5/6, 7/8) sont testés sur
+**10 cas chacun**, avec une phase et un décalage de bits tirés au hasard à
+chaque cas. S'y ajoutent 10 cas de QPSK valide **non DVB-S** qui doivent être
 rejetés, et un test de bout en bout via la ligne de commande.
 
-La suite se termine par une matrice de confusion multi-classes : une ligne
-et une colonne par hypothèse de codage, plus « AUCUNE » (vérité) et « R »
-(rejet) pour les signaux non DVB-S.
+La suite se termine par une matrice de confusion des rendements : lignes =
+rendement émis, colonnes = rendement prédit (plus une colonne « Rejet »).
 
 Hypothèse du détecteur : les symboles IQ sont déjà synchronisés et filtrés
 SRRC ; ils correspondent au symbole à l'instant de décision.
@@ -37,19 +37,14 @@ VALID = "signal_dvbs_valide.bin"
 INVALID = "signal_dvbs_invalide.bin"
 N_CASES = 10
 
-# Matrice de confusion binaire de la détection : DVB-S présent vs absent.
-CONFUSION = {"TP": 0, "TN": 0, "FP": 0, "FN": 0}
+# Matrice de confusion des rendements : 5 rendements + colonne « rejet ».
+RATE_LABELS = list(det.CODE_RATES)
+N_RATES = len(RATE_LABELS)
+RATE_INDEX = {rate: i for i, rate in enumerate(RATE_LABELS)}
+RATE_MATRIX = np.zeros((N_RATES, N_RATES + 1), dtype=int)
 
-# Matrice multi-classes : 32 hypothèses de codage + « aucune / rejet ».
-HYPOTHESES = [(phase, shift) for phase in det.PHASES for shift in range(8)]
-HYP_INDEX = {hypothesis: i for i, hypothesis in enumerate(HYPOTHESES)}
-N_HYP = len(HYPOTHESES)
-MULTI = np.zeros((N_HYP + 1, N_HYP + 1), dtype=int)  # ligne/col 32 = aucune/rejet
-
-
-def _hyp_label(hypothesis):
-    phase, shift = hypothesis
-    return f"P{phase}/S{shift}"
+# Signaux QPSK valides mais non DVB-S : doivent tous être rejetés.
+NON_DVBS = {"total": 0, "rejected": 0}
 
 
 def _require(condition, message):
@@ -57,75 +52,63 @@ def _require(condition, message):
         raise AssertionError(message)
 
 
-def _reset_confusion():
-    for key in CONFUSION:
-        CONFUSION[key] = 0
-    MULTI.fill(0)
+def _reset_matrices():
+    RATE_MATRIX.fill(0)
+    NON_DVBS["total"] = 0
+    NON_DVBS["rejected"] = 0
 
 
-def _record_decision(expected_dvb, detected, true_hyp=None, predicted_hyp=None):
-    """Enregistre une décision binaire et une décision multi-classes."""
-    if expected_dvb and detected:
-        CONFUSION["TP"] += 1
-    elif expected_dvb and not detected:
-        CONFUSION["FN"] += 1
-    elif not expected_dvb and detected:
-        CONFUSION["FP"] += 1
-    else:
-        CONFUSION["TN"] += 1
-
-    if expected_dvb and true_hyp in HYP_INDEX:
-        row = HYP_INDEX[true_hyp]
-    else:
-        row = N_HYP
-    if detected and predicted_hyp is not None:
-        column = HYP_INDEX[predicted_hyp]
-    else:
-        column = N_HYP
-    MULTI[row, column] += 1
+def _record_rate(true_rate, best):
+    """Enregistre le rendement prédit (ou un rejet) pour un signal DVB-S."""
+    row = RATE_INDEX[true_rate]
+    detected = (best["score"] >= det.MIN_CONSECUTIVE
+                and best["code_rate"] in RATE_INDEX)
+    column = RATE_INDEX[best["code_rate"]] if detected else N_RATES
+    RATE_MATRIX[row, column] += 1
 
 
-def _print_confusion_matrix():
-    tp, tn = CONFUSION["TP"], CONFUSION["TN"]
-    fp, fn = CONFUSION["FP"], CONFUSION["FN"]
-    total = tp + tn + fp + fn
+def _record_non_dvbs(detected):
+    NON_DVBS["total"] += 1
+    if not detected:
+        NON_DVBS["rejected"] += 1
 
-    def ratio(numerator, denominator):
-        return numerator / denominator if denominator else 1.0
 
-    accuracy = ratio(tp + tn, total)
-    precision = ratio(tp, tp + fp)
-    recall = ratio(tp, tp + fn)
+def _percent(numerator, denominator):
+    if not denominator:
+        return "n/a"
+    return f"{100 * numerator / denominator:.1f}".replace(".", ",") + " %"
 
-    print("\n=== Matrice de confusion — hypothèses de codage ===")
-    print("Lignes = hypothèse réelle, colonnes = hypothèse prédite "
-          "(· = 0, R = rejet)")
-    header = f"{'':10}" + "".join(f"{i:>3}" for i in range(N_HYP)) + f"{'R':>3}"
+
+def _print_rate_matrix():
+    correct = int(np.trace(RATE_MATRIX[:, :N_RATES]))
+    total = int(RATE_MATRIX.sum())
+    rejected = int(RATE_MATRIX[:, N_RATES].sum())
+
+    print("\n=== Matrice de confusion — rendements de codage ===")
+    print("Lignes = rendement émis, colonnes = rendement prédit "
+          "(· = 0, Rejet = aucun flux)")
+    header = (f"{'Réel \\ Prédit':<16}"
+              + "".join(f"{label:>8}" for label in RATE_LABELS)
+              + f"{'Rejet':>8}")
     print(header)
-
-    labels = [_hyp_label(hypothesis) for hypothesis in HYPOTHESES]
-    for row, label in enumerate(labels + ["AUCUNE"]):
+    for row, label in enumerate(RATE_LABELS):
         cells = "".join(
-            "  ·" if value == 0 else f"{value:>3}" for value in MULTI[row]
+            "       ·" if value == 0 else f"{value:>8}"
+            for value in RATE_MATRIX[row]
         )
-        print(f"{label:<10}{cells}")
+        print(f"{label:<16}{cells}")
 
-    print("\nLégende :")
-    for start in range(0, N_HYP, 8):
-        entries = "  ".join(
-            f"{i}={labels[i]}" for i in range(start, min(start + 8, N_HYP))
-        )
-        print(f"  {entries}")
-
-    def percent(value):
-        return f"{100 * value:.1f}".replace(".", ",") + " %"
-
-    print(f"\nCas évalués : {total}"
-          f"  ({tp + fn} DVB-S, {tn + fp} non DVB-S)")
-    print(f"Exactitude : {percent(accuracy)}"
-          f" | Précision : {percent(precision)}"
-          f" | Rappel : {percent(recall)}")
-    print("Diagonale = hypothèse retrouvée ; R = aucune hypothèse / rejet")
+    print(f"\nCas DVB-S évalués : {total} "
+          f"({N_CASES} par rendement)")
+    print(f"Rendements correctement identifiés : {correct}/{total} "
+          f"({_percent(correct, total)})")
+    print("Exactitude par rendement : " + "  ".join(
+        f"{label} {RATE_MATRIX[i, i]}/{int(RATE_MATRIX[i].sum())}"
+        for i, label in enumerate(RATE_LABELS)
+    ))
+    print(f"Rejets à tort : {rejected}")
+    print(f"Non DVB-S (QPSK valide sans tramage) : "
+          f"{NON_DVBS['rejected']}/{NON_DVBS['total']} correctement rejetés")
 
 
 def _run_detector(filename):
@@ -137,16 +120,12 @@ def _run_detector(filename):
     )
 
 
-def _parse_simulator_hypothesis(stdout):
-    match = re.search(r"phase=(\d+)°,\s*bit_shift=(\d+)", stdout)
-    return (int(match.group(1)), int(match.group(2))) if match else None
-
-
 def _parse_detector_hypothesis(stdout):
     phase = re.search(r"Phase\s*:\s*(\d+)°", stdout)
     shift = re.search(r"Décalage de bits\s*:\s*(\d+)", stdout)
-    if phase and shift:
-        return int(phase.group(1)), int(shift.group(1))
+    rate = re.search(r"Rendement de codage\s*:\s*(\d+/\d+)", stdout)
+    if phase and shift and rate:
+        return int(phase.group(1)), int(shift.group(1)), rate.group(1)
     return None
 
 
@@ -181,18 +160,11 @@ def test_viterbi_decoder_cases():
         _require(np.array_equal(decoded[:keep], message[:keep]),
                  f"cas {case + 1}/{N_CASES} : Viterbi Numba incorrect")
 
-        if det.NUMBA_AVAILABLE:
-            reference = det.viterbi_decode(
-                det.trellis, coded, mode="hard", terminated=False
-            )
-            _require(np.array_equal(decoded, reference),
-                     f"cas {case + 1}/{N_CASES} : Numba != commpy")
-        else:
-            reference = det.viterbi_decode(
-                det.trellis, coded, mode="hard", terminated=False
-            )
-            _require(np.array_equal(decoded, reference),
-                     f"cas {case + 1}/{N_CASES} : Viterbi commpy incorrect")
+        reference = det.viterbi_decode(
+            det.trellis, coded, mode="hard", terminated=False
+        )
+        _require(np.array_equal(decoded, reference),
+                 f"cas {case + 1}/{N_CASES} : Numba != commpy")
 
 
 # ---------------------------------------------------------------------------
@@ -259,72 +231,80 @@ def test_descrambler_cases():
 
 
 # ---------------------------------------------------------------------------
-# 6. Détecteur complet : 10 signaux DVB-S
+# 6. Détecteur complet : 10 signaux DVB-S au rendement 1/2
 # ---------------------------------------------------------------------------
 def test_detector_cases():
     np.random.seed(42)
     source = sim.generate_ts_packets(2)  # 16 paquets
     n_packets = len(source) // det.TS_PACKET_SIZE
+    rng = np.random.default_rng(606)
 
-    last_symbols = None
-    last_phase = last_shift = None
+    last_symbols = last_phase = last_shift = None
     for case in range(N_CASES):
-        phase = det.PHASES[case % len(det.PHASES)]
-        shift = case % 8
+        phase = int(rng.choice(det.PHASES))
+        shift = int(rng.integers(0, 8))
         symbols = sim.full_tx_chain(
             source, phase, shift, snr_db=8.0, seed=100 + case
         )
         best = det.detect_symbols(symbols, verbose=False)
-        detected = best["score"] >= det.MIN_CONSECUTIVE
-        _record_decision(True, detected, (phase, shift),
-                         (best["phase"], best["bit_shift"]))
         _require(best["score"] == n_packets,
                  f"cas {case + 1}/{N_CASES} : chaîne={best['score']}, "
                  f"attendu={n_packets}")
-        _require((best["phase"], best["bit_shift"]) == (phase, shift),
-                 f"cas {case + 1}/{N_CASES} : phase/shift="
-                 f"{best['phase']}/{best['bit_shift']}, attendu {phase}/{shift}")
+        _require((best["phase"], best["bit_shift"], best["code_rate"])
+                 == (phase, shift, "1/2"),
+                 f"cas {case + 1}/{N_CASES} : hypothèse="
+                 f"{best['phase']}/{best['bit_shift']}/{best['code_rate']}, "
+                 f"attendu {phase}/{shift}/1/2")
         _require(det.extract_ts(best) == source,
                  f"cas {case + 1}/{N_CASES} : TS extrait différent")
         last_symbols, last_phase, last_shift = symbols, phase, shift
 
     # Le balayage complet doit donner le même résultat que le préfiltrage.
     best_full = det.detect_symbols(last_symbols, verbose=False, screening=False)
-    _require((best_full["score"], best_full["phase"], best_full["bit_shift"])
-             == (n_packets, last_phase, last_shift),
+    _require((best_full["score"], best_full["phase"],
+              best_full["bit_shift"], best_full["code_rate"])
+             == (n_packets, last_phase, last_shift, "1/2"),
              "repli balayage complet : résultat différent du préfiltrage")
     _require(det.extract_ts(best_full) == source,
              "repli balayage complet : TS extrait différent")
 
 
 # ---------------------------------------------------------------------------
-# 6 bis. Toutes les hypothèses de codage : 32 cas (4 phases x 8 décalages)
+# 7. Rendements de codage : 5 rendements x 10 cas, phase/shift aléatoires
 # ---------------------------------------------------------------------------
-def test_all_coding_hypotheses():
+def test_code_rate_cases():
     np.random.seed(42)
     source = sim.generate_ts_packets(2)  # 16 paquets
     n_packets = len(source) // det.TS_PACKET_SIZE
+    rng = np.random.default_rng(20251205)
 
-    for index, (phase, shift) in enumerate(HYPOTHESES):
-        symbols = sim.full_tx_chain(
-            source, phase, shift, snr_db=8.0, seed=1000 + index
-        )
-        best = det.detect_symbols(symbols, verbose=False)
-        detected = best["score"] >= det.MIN_CONSECUTIVE
-        _record_decision(True, detected, (phase, shift),
-                         (best["phase"], best["bit_shift"]))
-        _require(detected and best["score"] == n_packets,
-                 f"hypothèse {_hyp_label((phase, shift))} : "
-                 f"chaîne={best['score']}, attendu={n_packets}")
-        _require((best["phase"], best["bit_shift"]) == (phase, shift),
-                 f"hypothèse {_hyp_label((phase, shift))} : prédite "
-                 f"{_hyp_label((best['phase'], best['bit_shift']))}")
-        _require(det.extract_ts(best) == source,
-                 f"hypothèse {_hyp_label((phase, shift))} : TS différent")
+    for rate in RATE_LABELS:
+        for case in range(N_CASES):
+            phase = int(rng.choice(det.PHASES))
+            shift = int(rng.integers(0, 8))
+            seed = int(rng.integers(0, 2**31 - 1))
+            symbols = sim.full_tx_chain(
+                source, phase, shift, snr_db=10.0,
+                seed=seed, code_rate=rate,
+            )
+            best = det.detect_symbols(symbols, verbose=False)
+            _record_rate(rate, best)
+
+            label = f"rendement {rate}, cas {case + 1}/{N_CASES}"
+            _require(best["score"] == n_packets,
+                     f"{label} : chaîne={best['score']}, "
+                     f"attendu={n_packets}")
+            _require((best["phase"], best["bit_shift"], best["code_rate"])
+                     == (phase, shift, rate),
+                     f"{label} : hypothèse="
+                     f"{best['phase']}/{best['bit_shift']}/{best['code_rate']}"
+                     f", attendu {phase}/{shift}/{rate}")
+            _require(det.extract_ts(best) == source,
+                     f"{label} : TS extrait différent")
 
 
 # ---------------------------------------------------------------------------
-# 7. QPSK valide non DVB-S : 10 cas qui doivent être rejetés
+# 8. QPSK valide non DVB-S : 10 cas qui doivent être rejetés
 # ---------------------------------------------------------------------------
 def test_non_dvbs_qpsk_cases():
     for case in range(N_CASES):
@@ -343,16 +323,15 @@ def test_non_dvbs_qpsk_cases():
 
         best = det.detect_symbols(symbols, verbose=False)
         detected = best["score"] >= det.MIN_CONSECUTIVE
-        predicted = ((best["phase"], best["bit_shift"])
-                     if best["phase"] is not None else None)
-        _record_decision(False, detected, None, predicted)
-        _require(best["score"] < det.MIN_CONSECUTIVE,
+        _record_non_dvbs(detected)
+        _require(not detected,
                  f"cas {case + 1}/{N_CASES} : faux positif QPSK non DVB-S "
-                 f"(score={best['score']}, phase={phase}, shift={shift})")
+                 f"(score={best['score']}, rendement={best['code_rate']}, "
+                 f"phase={phase}, shift={shift})")
 
 
 # ---------------------------------------------------------------------------
-# 8. Bout en bout par la ligne de commande
+# 9. Bout en bout par la ligne de commande
 # ---------------------------------------------------------------------------
 def test_end_to_end_cli():
     """Génération des fixtures, détection CLI et comparaison du TS extrait."""
@@ -369,21 +348,23 @@ def test_end_to_end_cli():
     )
     if result.returncode != 0:
         raise AssertionError(f"simulateur en échec :\n{result.stderr}")
-    true_hypothesis = _parse_simulator_hypothesis(result.stdout)
 
     # Le simulateur initialise np.random.seed(42) : le TS source est reproductible.
     np.random.seed(42)
     source_ts = sim.generate_ts_packets(10)
 
-    # --- Cas valide ---
+    # --- Cas valide (rendement 1/2 par défaut) ---
     result = _run_detector(VALID)
-    detected = "Flux MPEG-TS DÉTECTÉ" in result.stdout
-    predicted = _parse_detector_hypothesis(result.stdout) if detected else None
-    _record_decision(True, detected, true_hypothesis, predicted)
-    if not detected:
+    if "Flux MPEG-TS DÉTECTÉ" not in result.stdout:
         raise AssertionError(f"flux valide non détecté :\n{result.stdout}")
     if "Vérification sync 0x47 : OK" not in result.stdout:
         raise AssertionError(f"sync invalide après extraction :\n{result.stdout}")
+
+    predicted = _parse_detector_hypothesis(result.stdout)
+    if predicted is None or predicted[2] != "1/2":
+        raise AssertionError(
+            f"rendement du flux valide mal identifié :\n{result.stdout}"
+        )
 
     extracted_path = ROOT / (Path(VALID).stem + "_extrait.ts")
     if not extracted_path.exists():
@@ -397,10 +378,7 @@ def test_end_to_end_cli():
 
     # --- Cas invalide ---
     result = _run_detector(INVALID)
-    detected = "Flux MPEG-TS DÉTECTÉ" in result.stdout
-    predicted = _parse_detector_hypothesis(result.stdout) if detected else None
-    _record_decision(False, detected, None, predicted)
-    if detected:
+    if "Flux MPEG-TS DÉTECTÉ" in result.stdout:
         raise AssertionError(
             f"faux positif sur données aléatoires :\n{result.stdout}"
         )
@@ -420,13 +398,13 @@ def run_tests():
          test_descrambler_cases, N_CASES),
         (f"détecteur complet ({N_CASES} cas)",
          test_detector_cases, N_CASES),
-        (f"hypothèses de codage ({len(HYPOTHESES)} cas)",
-         test_all_coding_hypotheses, len(HYPOTHESES)),
+        (f"rendements de codage ({N_RATES * N_CASES} cas)",
+         test_code_rate_cases, N_RATES * N_CASES),
         (f"QPSK non DVB-S rejeté ({N_CASES} cas)",
          test_non_dvbs_qpsk_cases, N_CASES),
         ("bout en bout CLI (valide + invalide)", test_end_to_end_cli, None),
     ]
-    _reset_confusion()
+    _reset_matrices()
     passed = 0
     for name, fn, cases in tests:
         print(f"\n--- {name} ---")
@@ -438,7 +416,7 @@ def run_tests():
         except Exception as exc:
             print(f"❌ ÉCHEC : {exc}")
     print(f"\nRésumé : {passed}/{len(tests)} tests réussis")
-    _print_confusion_matrix()
+    _print_rate_matrix()
     return passed == len(tests)
 
 

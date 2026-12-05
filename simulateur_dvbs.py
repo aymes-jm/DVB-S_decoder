@@ -6,7 +6,7 @@ Chaîne d'émission :
     -> Embrouillage PRBS + inversion 0x47/0xB8 au premier paquet de trame
     -> RS(204,188)
     -> Entrelacement convolutif I=12, M=17
-    -> Codage convolutif K=7 (171,133)
+    -> Codage convolutif K=7 (171,133), puis poinçonnage (1/2 à 7/8)
     -> Décalage aléatoire global (0..7 bits) dans le flux codé
     -> Modulation QPSK avec rotation de phase aléatoire (0/90/180/270)
     -> Bruit blanc gaussien
@@ -27,6 +27,17 @@ INTERLEAVER_DEPTH = 12
 INTERLEAVER_M = 17
 DEINT_DELAY = INTERLEAVER_DEPTH * (INTERLEAVER_DEPTH - 1) * INTERLEAVER_M
 PRBS_INIT = 0b100101010000000
+
+# Rendements du code convolutif poinçonné DVB-S (EN 300 421).
+# Chaque motif donne les bits X et Y conservés par période.
+PUNCTURE_PATTERNS = {
+    "1/2": ([1], [1]),
+    "2/3": ([1, 0], [1, 1]),
+    "3/4": ([1, 0, 1], [1, 1, 0]),
+    "5/6": ([1, 0, 1, 0, 1], [1, 1, 0, 1, 0]),
+    "7/8": ([1, 0, 0, 0, 1, 0, 1], [1, 1, 1, 1, 0, 1, 0]),
+}
+CODE_RATES = tuple(PUNCTURE_PATTERNS)
 
 trellis = Trellis(constraint_length=7, generators=(0o171, 0o133))
 encoder = ConvolutionalEncoder(trellis)
@@ -105,9 +116,28 @@ def convolutional_interleave(data: bytes, flush: bool = True) -> bytes:
 
 
 def conv_encode_bits(bits):
-    """Encodage convolutif rendement 1/2."""
+    """Encodage convolutif de base, rendement 1/2."""
     codeword, _ = encoder.encode(bits, terminate=False)
     return codeword
+
+
+def puncture(coded_bits, code_rate="1/2"):
+    """Poinçonnage DVB-S du flux codé à rendement 1/2."""
+    if code_rate not in PUNCTURE_PATTERNS:
+        raise ValueError(f"rendement inconnu : {code_rate}")
+    x_pattern, y_pattern = PUNCTURE_PATTERNS[code_rate]
+    period = len(x_pattern)
+    n_pairs = len(coded_bits) // 2
+
+    pairs = np.empty((n_pairs, 2), dtype=np.uint8)
+    pairs[:, 0] = coded_bits[0:2 * n_pairs:2]
+    pairs[:, 1] = coded_bits[1:2 * n_pairs:2]
+
+    indices = np.arange(n_pairs) % period
+    keep = np.empty((n_pairs, 2), dtype=bool)
+    keep[:, 0] = np.asarray(x_pattern, dtype=bool)[indices]
+    keep[:, 1] = np.asarray(y_pattern, dtype=bool)[indices]
+    return pairs[keep]
 
 
 def qpsk_modulate(bits, phase_deg=0.0):
@@ -138,14 +168,14 @@ def save_iq(filename, symbols):
     interleaved.tofile(filename)
 
 
-def full_tx_chain(ts_bytes, phase_deg, bit_shift, snr_db, seed):
+def full_tx_chain(ts_bytes, phase_deg, bit_shift, snr_db, seed, code_rate="1/2"):
     """
     Chaîne d'émission complète.
 
-    Le décalage `bit_shift` (0..7) est appliqué APRÈS l'encodage convolutif :
-    il modélise un flux codé reçu sans alignement connu, ce que le récepteur
-    doit retrouver par recherche. Il couvre à la fois l'alignement d'octet
-    et la parité des paires du code 1/2.
+    Le décalage `bit_shift` (0..7) est appliqué APRÈS le codage convolutif et
+    le poinçonnage : il modélise un flux codé reçu sans alignement connu, ce
+    que le récepteur doit retrouver par recherche. `code_rate` sélectionne le
+    rendement DVB-S (1/2, 2/3, 3/4, 5/6 ou 7/8).
     """
     np.random.seed(seed)
     scrambled = dvbs_scramble(ts_bytes)
@@ -153,7 +183,7 @@ def full_tx_chain(ts_bytes, phase_deg, bit_shift, snr_db, seed):
     interleaved = convolutional_interleave(rs_data, flush=True)
     bits = np.unpackbits(np.frombuffer(interleaved, dtype=np.uint8))
 
-    coded_bits = conv_encode_bits(bits)
+    coded_bits = puncture(conv_encode_bits(bits), code_rate)
 
     if bit_shift > 0:
         prefix = np.random.randint(0, 2, bit_shift).astype(np.uint8)
@@ -172,9 +202,12 @@ if __name__ == "__main__":
 
     phase = int(np.random.choice([0, 90, 180, 270]))
     bit_shift = int(np.random.randint(0, 8))
-    print(f"Paramètres aléatoires : phase={phase}°, bit_shift={bit_shift}")
+    code_rate = "1/2"
+    print(f"Paramètres aléatoires : phase={phase}°, bit_shift={bit_shift}, "
+          f"rendement={code_rate}")
 
-    noisy = full_tx_chain(ts_data, phase, bit_shift, snr_db=8.0, seed=1)
+    noisy = full_tx_chain(ts_data, phase, bit_shift, snr_db=8.0, seed=1,
+                          code_rate=code_rate)
     save_iq("signal_dvbs_valide.bin", noisy)
     print(f"Fichier signal_dvbs_valide.bin généré ({len(noisy)} symboles)")
 

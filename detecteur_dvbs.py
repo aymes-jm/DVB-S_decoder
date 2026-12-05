@@ -8,16 +8,20 @@ Hypothèses d'entrée :
     - pas de rotation de porteuse résiduelle au-delà d'un multiple de 90°.
 
 Stratégie rapide :
-    1. préfiltrage : les 4 phases x 8 décalages sont notés sur un court
-       préfixe (Viterbi seul). Les sync bytes sont en effet visibles tous les
-       204 octets dès la sortie du Viterbi : la branche 0 de l'entrelaceur a
-       un délai nul et la parité RS est ajoutée après le message, donc le
-       premier octet de chaque paquet RS est le sync (0x47/0xB8). Ni
-       désentrelacement ni RS ne sont nécessaires à ce stade ;
+    1. préfiltrage : les 4 phases x 8 décalages x 5 rendements de codage sont
+       notés sur un court préfixe (Viterbi seul). Les sync bytes sont en effet
+       visibles tous les 204 octets dès la sortie du Viterbi : la branche 0 de
+       l'entrelaceur a un délai nul et la parité RS est ajoutée après le
+       message, donc le premier octet de chaque paquet RS est le sync
+       (0x47/0xB8). Ni désentrelacement ni RS ne sont nécessaires à ce stade ;
     2. seules les meilleures hypothèses subissent la chaîne complète
        (Viterbi + désentrelacement + RS) ;
     3. repli automatique sur le balayage complet si le préfiltrage est
        ambigu (signal trop court ou SNR très dégradé).
+
+Rendements DVB-S : 1/2, 2/3, 3/4, 5/6 et 7/8. Le flux reçu est dépoinçonné
+avant le Viterbi ; les positions supprimées à l'émission sont marquées comme
+effacements (le Viterbi les ignore).
 
 Viterbi : implémentation Numba qui calcule les métriques de branche à la
 volée (pas de tableau (n_symbols, 64, 2, 2)), avec repli sur `commpy` si
@@ -63,16 +67,27 @@ DEINT_DELAY = INTERLEAVER_DEPTH * (INTERLEAVER_DEPTH - 1) * INTERLEAVER_M
 PRBS_INIT = 0b100101010000000
 MIN_CONSECUTIVE = 5
 
-# Préfiltrage : nombre de paquets RS décodés pour noter chaque hypothèse.
+# Rendements du code convolutif poinçonné DVB-S (EN 300 421).
+PUNCTURE_PATTERNS = {
+    "1/2": ([1], [1]),
+    "2/3": ([1, 0], [1, 1]),
+    "3/4": ([1, 0, 1], [1, 1, 0]),
+    "5/6": ([1, 0, 1, 0, 1], [1, 1, 0, 1, 0]),
+    "7/8": ([1, 0, 0, 0, 1, 0, 1], [1, 1, 1, 1, 0, 1, 0]),
+}
+CODE_RATES = tuple(PUNCTURE_PATTERNS)
+
+# Préfiltrage : 6 paquets RS. Le préfixe est dimensionné pour le rendement
+# 1/2 (le plus redondant), donc il suffit aussi aux rendements supérieurs.
 PREFIX_PACKETS = 6
-PREFIX_CODED_BYTES_PER_PACKET = RS_PACKET_SIZE * 2  # rendement 1/2
-PREFIX_SYMBOLS_PER_PACKET = PREFIX_CODED_BYTES_PER_PACKET * 8 // 2
-SCREEN_TOP_K = 2          # hypothèses envoyées à la chaîne complète
+PREFIX_SYMBOLS = PREFIX_PACKETS * RS_PACKET_SIZE * 8 + 16
+SCREEN_TOP_K = 3          # hypothèses envoyées à la chaîne complète
 SCREEN_MIN_SYNC = 3       # en dessous, on considère qu'il n'y a pas de signal
 EARLY_EXIT_CHAIN = 12     # au-delà, inutile tester les autres candidats
 
 PHASES = (0, 90, 180, 270)
-ALL_HYPOTHESES = [(phase, shift) for phase in PHASES for shift in range(8)]
+ALL_HYPOTHESES = [(phase, shift, rate) for phase in PHASES
+                  for shift in range(8) for rate in CODE_RATES]
 
 trellis = Trellis(constraint_length=7, generators=(0o171, 0o133))
 rs_codec = RSCodec(16, nsize=204, fcr=0, prim=0x11d, generator=2, c_exp=8)
@@ -81,13 +96,16 @@ _OUTPUT_BITS = np.ascontiguousarray(trellis.output_bits, dtype=np.int64)
 
 
 @njit(cache=True)
-def _viterbi_hard_numba(next_state, output_bits, bits):
+def _viterbi_hard_masked(next_state, output_bits, bits, mask):
     """
-    Viterbi à décision dure, métriques de branche calculées à la volée.
+    Viterbi à décision dure avec effacements (dépoinçonnage).
 
-    Équivalent bit-à-bit à `commpy.viterbi_decode(..., mode='hard',
-    terminated=False)` : même métrique de Hamming, même état final (argmin
-    sur les 64 états) et même règle d'égalité.
+    `mask[i] == 0` marque un bit non transmis (position poinçonnée) : il est
+    ignoré dans la métrique de branche au lieu d'être considéré comme fiable.
+    Avec un masque entièrement à 1, le résultat est bit-à-bit identique à
+    `commpy.viterbi_decode(..., mode='hard', terminated=False)` : même métrique
+    de Hamming, même état final (argmin sur les 64 états) et même règle
+    d'égalité.
     """
     n_states = next_state.shape[0]
     n_symbols = bits.size // 2
@@ -102,6 +120,8 @@ def _viterbi_hard_numba(next_state, output_bits, bits):
     for t in range(n_symbols):
         b0 = bits[2 * t]
         b1 = bits[2 * t + 1]
+        m0 = mask[2 * t]
+        m1 = mask[2 * t + 1]
         for s in range(n_states):
             new_metric[s] = inf
         for s in range(n_states):
@@ -111,9 +131,9 @@ def _viterbi_hard_numba(next_state, output_bits, bits):
             for b in range(2):
                 ns = next_state[s, b]
                 dist = 0
-                if output_bits[s, b, 0] != b0:
+                if m0 != 0 and output_bits[s, b, 0] != b0:
                     dist += 1
-                if output_bits[s, b, 1] != b1:
+                if m1 != 0 and output_bits[s, b, 1] != b1:
                     dist += 1
                 cand = pm + dist
                 if cand < new_metric[ns]:
@@ -138,12 +158,19 @@ def _viterbi_hard_numba(next_state, output_bits, bits):
     return out
 
 
+def viterbi_erasure(bits, mask):
+    """Viterbi dur avec masque d'effacement (Numba si disponible)."""
+    bits = np.ascontiguousarray(bits, dtype=np.uint8)
+    mask = np.ascontiguousarray(mask, dtype=np.uint8)
+    return _viterbi_hard_masked(_NEXT_STATE, _OUTPUT_BITS, bits, mask)
+
+
 def viterbi_hard(bits):
-    """Viterbi dur : Numba si disponible, sinon commpy."""
+    """Viterbi dur sans effacement : Numba si disponible, sinon commpy."""
     if NUMBA_AVAILABLE:
-        return _viterbi_hard_numba(
-            _NEXT_STATE, _OUTPUT_BITS,
-            np.ascontiguousarray(bits, dtype=np.uint8),
+        bits = np.ascontiguousarray(bits, dtype=np.uint8)
+        return _viterbi_hard_masked(
+            _NEXT_STATE, _OUTPUT_BITS, bits, np.ones_like(bits)
         )
     return viterbi_decode(trellis, bits, mode="hard", terminated=False)
 
@@ -165,6 +192,55 @@ def qpsk_demodulate(symbols, phase_deg):
     bits[0::2] = (i < 0).astype(np.uint8)
     bits[1::2] = (r < 0).astype(np.uint8)
     return bits
+
+
+def depuncture(bits, code_rate):
+    """
+    Réinsère des effacements pour reconstruire le flux à rendement 1/2.
+
+    Retourne `(bits_dépoinçonnés, masque)`. `masque == 1` indique un bit
+    réellement reçu ; `masque == 0` marque une position supprimée à
+    l'émission, que le Viterbi doit ignorer.
+
+    Les motifs sont lus par blocs d'une période complète : les bits reçus
+    remplissent, dans l'ordre, les positions conservées du motif DVB-S.
+    """
+    if code_rate not in PUNCTURE_PATTERNS:
+        raise ValueError(f"rendement inconnu : {code_rate}")
+
+    if code_rate == "1/2":
+        arr = np.ascontiguousarray(bits, dtype=np.uint8)
+        return arr, np.ones_like(arr)
+
+    x_pattern, y_pattern = PUNCTURE_PATTERNS[code_rate]
+    period = len(x_pattern)
+
+    # Positions conservées dans un bloc de `period` paires (2*period bits).
+    slots = []
+    for k in range(period):
+        if x_pattern[k]:
+            slots.append(2 * k)
+        if y_pattern[k]:
+            slots.append(2 * k + 1)
+    slots = np.asarray(slots, dtype=np.int64)
+    n_keep = len(slots)
+
+    n_blocks = len(bits) // n_keep
+    if n_blocks == 0:
+        empty = np.zeros(0, dtype=np.uint8)
+        return empty, empty.copy()
+
+    values = np.asarray(bits[:n_blocks * n_keep], dtype=np.uint8)
+    n_out = n_blocks * 2 * period
+    out = np.zeros(n_out, dtype=np.uint8)
+    mask = np.zeros(n_out, dtype=np.uint8)
+    positions = (
+        np.arange(n_blocks, dtype=np.int64)[:, None] * (2 * period)
+        + slots[None, :]
+    ).ravel()
+    out[positions] = values
+    mask[positions] = 1
+    return out, mask
 
 
 def convolutional_deinterleave(data: bytes, flush: bool = True) -> bytes:
@@ -288,55 +364,62 @@ def _score_sync_pattern(buf: bytes, n_packets: int):
     return n_sync, best_run
 
 
-def prefix_sync_scores(symbols, n_packets: int = PREFIX_PACKETS):
+def prefix_sync_scores(symbols):
     """
-    Préfiltrage : note les 32 hypothèses sur un court préfixe.
+    Préfiltrage : note les 160 hypothèses sur un court préfixe.
 
-    Retourne une liste triée décroissante de (n_sync, chaîne, phase, shift).
+    Hypothèses = 4 phases x 8 décalages de bits x 5 rendements de codage.
+    Retourne une liste triée décroissante de
+    `(n_sync, chaîne, phase, décalage, rendement)`.
+
     On ne désentrelace pas et on ne décode pas RS : le premier octet de
     chaque paquet RS est directement lisible dans la sortie du Viterbi.
     """
-    max_packets = len(symbols) // PREFIX_SYMBOLS_PER_PACKET
-    n_packets = min(n_packets, max_packets)
-    if n_packets < 2:
+    n_symbols = min(len(symbols), PREFIX_SYMBOLS)
+    # Deux paquets RS au rendement 1/2 : en dessous, balayage complet.
+    if n_symbols < 2 * RS_PACKET_SIZE * 8:
         return []
-
-    n_symbols = min(len(symbols),
-                    n_packets * PREFIX_SYMBOLS_PER_PACKET + 8)
-    n_coded_bits = n_packets * PREFIX_CODED_BYTES_PER_PACKET * 8
     prefix = symbols[:n_symbols]
 
     scores = []
     for phase_deg in PHASES:
         coded = qpsk_demodulate(prefix, phase_deg)
         for bit_shift in range(8):
-            bits = coded[bit_shift:]
-            n_bits = min(len(bits), n_coded_bits)
-            n_bits -= n_bits % 8
-            if n_bits < 2 * RS_PACKET_SIZE * 8:
-                continue
-            v_bits = viterbi_hard(bits[:n_bits])
-            v_bytes = np.packbits(v_bits[:len(v_bits) // 8 * 8]).tobytes()
-            n_sync, run = _score_sync_pattern(v_bytes, n_packets)
-            scores.append((n_sync, run, phase_deg, bit_shift))
+            shifted = coded[bit_shift:]
+            for code_rate in CODE_RATES:
+                bits, mask = depuncture(shifted, code_rate)
+                n_bytes = len(bits) // 8
+                if n_bytes < 2 * RS_PACKET_SIZE:
+                    continue
+                v_bits = viterbi_erasure(
+                    bits[:n_bytes * 8], mask[:n_bytes * 8]
+                )
+                v_bytes = np.packbits(v_bits).tobytes()
+                n_sync, run = _score_sync_pattern(v_bytes, PREFIX_PACKETS)
+                scores.append(
+                    (n_sync, run, phase_deg, bit_shift, code_rate)
+                )
 
     scores.sort(key=lambda item: (item[0], item[1]), reverse=True)
     return scores
 
 
-def decode_chain(symbols, phase_deg, bit_shift):
+def decode_chain(symbols, phase_deg, bit_shift, code_rate):
     """
-    Chaîne de décodage complète pour une hypothèse (phase, décalage de bits).
+    Chaîne de décodage complète pour une hypothèse
+    (phase, décalage de bits, rendement de codage).
     """
     coded_bits = qpsk_demodulate(symbols, phase_deg)
     shifted = coded_bits[bit_shift:]
-    num_bytes = len(shifted) // 8
+    bits, mask = depuncture(shifted, code_rate)
+    num_bytes = len(bits) // 8
     if num_bytes < RS_PACKET_SIZE * MIN_CONSECUTIVE:
         return None, None, 0, 0
 
-    bits = shifted[:num_bytes * 8]
+    bits = bits[:num_bytes * 8]
+    mask = mask[:num_bytes * 8]
     try:
-        v_bits = viterbi_hard(bits)
+        v_bits = viterbi_erasure(bits, mask)
     except Exception:
         return None, None, 0, 0
     if v_bits is None or len(v_bits) < 100:
@@ -352,26 +435,29 @@ def decode_chain(symbols, phase_deg, bit_shift):
 def _scan_candidates(symbols, candidates, verbose=False):
     """Décode une liste d'hypothèses et garde la meilleure."""
     best = {"score": 0, "phase": None, "bit_shift": None,
-            "start": None, "total_sync": 0, "decoded": None}
+            "code_rate": None, "start": None, "total_sync": 0,
+            "decoded": None}
 
     total = len(candidates)
-    for count, (phase_deg, bit_shift) in enumerate(candidates, 1):
+    for count, (phase_deg, bit_shift, code_rate) in enumerate(candidates, 1):
         rs_out, start, chain, total_sync = decode_chain(
-            symbols, phase_deg, bit_shift
+            symbols, phase_deg, bit_shift, code_rate
         )
         if rs_out is None:
             continue
         if (chain > best["score"]
-                or (chain == best["score"] and total_sync > best["total_sync"])):
+                or (chain == best["score"]
+                    and total_sync > best["total_sync"])):
             best.update({
                 "score": chain, "phase": phase_deg,
-                "bit_shift": bit_shift, "start": start,
-                "total_sync": total_sync, "decoded": rs_out
+                "bit_shift": bit_shift, "code_rate": code_rate,
+                "start": start, "total_sync": total_sync,
+                "decoded": rs_out
             })
             if verbose:
                 print(f"  [{count}/{total}] nouveau meilleur : "
                       f"phase={phase_deg}°, bit_shift={bit_shift}, "
-                      f"start={start}, chain={chain}")
+                      f"rendement={code_rate}, start={start}, chain={chain}")
         if chain >= EARLY_EXIT_CHAIN:
             break
     return best
@@ -387,12 +473,14 @@ def detect_symbols(symbols, verbose=True, screening=True):
 
     if screening and scores:
         if verbose:
-            top = [(phase, shift, n_sync)
-                   for n_sync, _run, phase, shift in scores[:3]]
+            top = [(phase, shift, rate, n_sync)
+                   for n_sync, _run, phase, shift, rate in scores[:3]]
             print(f"  Préfiltrage : {len(scores)} hypothèses, top="
                   f"{top} (confiance={'oui' if confident else 'non'})")
 
-        candidates = [(phase, shift) for _n, _r, phase, shift in scores[:SCREEN_TOP_K]]
+        candidates = [(phase, shift, rate)
+                      for _n, _r, phase, shift, rate
+                      in scores[:SCREEN_TOP_K]]
         best = _scan_candidates(symbols, candidates, verbose)
 
         # Préfiltrage confiant mais échec : balayage complet de sécurité.
@@ -457,6 +545,7 @@ if __name__ == "__main__":
         print(f">>> Flux MPEG-TS DÉTECTÉ <<<")
         print(f"  Phase : {best['phase']}°")
         print(f"  Décalage de bits : {best['bit_shift']}")
+        print(f"  Rendement de codage : {best['code_rate']}")
         print(f"  Position du premier paquet : {best['start']} "
               f"(offset modulo 188 : {best['start'] % TS_PACKET_SIZE})")
         print(f"  Chaîne de synchronisation : {best['score']} paquets consécutifs")
