@@ -33,10 +33,16 @@ Après décodage complet, on cherche la plus longue chaîne de sync bytes
 0x47/0xB8 espacés de 188 octets. Le seuil de décision est de 5 paquets
 consécutifs. L'extraction démarre sur le premier 0xB8 de la chaîne (début
 d'un groupe de 8 paquets) afin d'aligner le désembrouillage PRBS.
+
+`detect_symbols()` et `detect()` renvoient un `DetectionResult` avec :
+    - `is_dvbs`   : flag de détection DVB-S ;
+    - `code_rate` : rendement de codage détecté (None si non DVB-S) ;
+    - `ts_bytes`  : trames MPEG-TS décodées en octets (None si non DVB-S).
 """
 
 import sys
 from pathlib import Path
+from typing import NamedTuple, Optional
 
 import numpy as np
 from reedsolo import RSCodec
@@ -90,6 +96,28 @@ EARLY_EXIT_CHAIN = 12     # au-delà, inutile tester les autres candidats
 PHASES = (0, 90, 180, 270)
 ALL_HYPOTHESES = [(phase, shift, rate) for phase in PHASES
                   for shift in range(8) for rate in CODE_RATES]
+
+
+class DetectionResult(NamedTuple):
+    """
+    Résultat global de la détection.
+
+    Champs principaux :
+        is_dvbs   : True si un flux MPEG-TS DVB-S a été détecté ;
+        code_rate : rendement de codage détecté ("1/2" ... "7/8") ou None ;
+        ts_bytes  : trames MPEG-TS décodées (octets, paquets de 188) ou None.
+
+    Champs de diagnostic (facultatifs) :
+        phase, bit_shift, score, start, total_sync.
+    """
+    is_dvbs: bool
+    code_rate: Optional[str]
+    ts_bytes: Optional[bytes]
+    phase: Optional[int] = None
+    bit_shift: Optional[int] = None
+    score: int = 0
+    start: Optional[int] = None
+    total_sync: int = 0
 
 trellis = Trellis(constraint_length=7, generators=(0o171, 0o133))
 rs_codec = RSCodec(16, nsize=204, fcr=0, prim=0x11d, generator=2, c_exp=8)
@@ -563,8 +591,8 @@ def _scan_candidates(symbols, candidates, verbose=False):
     return best
 
 
-def detect_symbols(symbols, verbose=True, screening=True):
-    """Détecte un flux TS à partir de symboles IQ déjà en mémoire."""
+def _detect_best(symbols, verbose=True, screening=True):
+    """Détection détaillée : retourne le meilleur candidat (dict interne)."""
     if verbose:
         print(f"  {len(symbols)} symboles IQ")
 
@@ -596,8 +624,38 @@ def detect_symbols(symbols, verbose=True, screening=True):
     return best
 
 
-def detect(filename, verbose=True, screening=True):
-    """Détecte un flux TS à partir d'un fichier de symboles IQ."""
+def detect_symbols(symbols, verbose=True, screening=True) -> DetectionResult:
+    """
+    Fonction de détection globale sur des symboles IQ en mémoire.
+
+    Retourne un `DetectionResult` avec :
+        - `is_dvbs`   : flag DVB-S ;
+        - `code_rate` : rendement de codage détecté (None si non DVB-S) ;
+        - `ts_bytes`  : trames MPEG-TS décodées en octets (None si non DVB-S).
+
+    Les champs `phase`, `bit_shift`, `score`, `start` et `total_sync` restent
+    disponibles à titre de diagnostic.
+    """
+    best = _detect_best(symbols, verbose=verbose, screening=screening)
+    ts = None
+    if best["score"] >= MIN_CONSECUTIVE:
+        ts = extract_ts(best)
+
+    is_dvbs = bool(ts)
+    return DetectionResult(
+        is_dvbs=is_dvbs,
+        code_rate=best["code_rate"] if is_dvbs else None,
+        ts_bytes=ts if is_dvbs else None,
+        phase=best["phase"],
+        bit_shift=best["bit_shift"],
+        score=best["score"],
+        start=best["start"],
+        total_sync=best["total_sync"],
+    )
+
+
+def detect(filename, verbose=True, screening=True) -> DetectionResult:
+    """Détection globale à partir d'un fichier de symboles IQ."""
     if verbose:
         print(f"Lecture de {filename}...")
     return detect_symbols(read_iq(filename), verbose=verbose, screening=screening)
@@ -638,34 +696,37 @@ if __name__ == "__main__":
         sys.exit(1)
 
     filename = sys.argv[1]
-    best = detect(filename, verbose=True)
+    result = detect(filename, verbose=True)
 
     print(f"\n=== Résultat ===")
-    if best["score"] >= MIN_CONSECUTIVE:
+    print(f"  DVB-S : {'oui' if result.is_dvbs else 'non'}")
+    print(f"  Rendement de codage : {result.code_rate or '—'}")
+
+    if result.is_dvbs:
         print(f">>> Flux MPEG-TS DÉTECTÉ <<<")
-        print(f"  Phase : {best['phase']}°")
-        print(f"  Décalage de bits : {best['bit_shift']}")
-        print(f"  Rendement de codage : {best['code_rate']}")
-        print(f"  Position du premier paquet : {best['start']} "
-              f"(offset modulo 188 : {best['start'] % TS_PACKET_SIZE})")
-        print(f"  Chaîne de synchronisation : {best['score']} paquets consécutifs")
+        print(f"  Phase : {result.phase}°")
+        print(f"  Décalage de bits : {result.bit_shift}")
+        print(f"  Position du premier paquet : {result.start} "
+              f"(offset modulo 188 : {result.start % TS_PACKET_SIZE})")
+        print(f"  Chaîne de synchronisation : {result.score} paquets consécutifs")
 
-        ts = extract_ts(best)
-        if ts:
-            n_packets = len(ts) // TS_PACKET_SIZE
-            print(f"  TS extrait : {n_packets} paquets ({len(ts)} octets)")
+        ts = result.ts_bytes
+        n_packets = len(ts) // TS_PACKET_SIZE
+        print(f"  Trames MPEG-TS décodées : {n_packets} paquets "
+              f"({len(ts)} octets)")
 
-            sync_ok = all(ts[i*TS_PACKET_SIZE] == SYNC_BYTE for i in range(n_packets))
-            print(f"  Vérification sync 0x47 : {'OK' if sync_ok else 'ÉCHEC'}")
+        sync_ok = all(ts[i*TS_PACKET_SIZE] == SYNC_BYTE for i in range(n_packets))
+        print(f"  Vérification sync 0x47 : {'OK' if sync_ok else 'ÉCHEC'}")
 
-            out_file = str(Path(filename).with_suffix('')) + '_extrait.ts'
-            with open(out_file, 'wb') as f:
-                f.write(ts)
-            print(f"  Flux TS sauvegardé dans {out_file}")
+        out_file = str(Path(filename).with_suffix('')) + '_extrait.ts'
+        with open(out_file, 'wb') as f:
+            f.write(ts)
+        print(f"  Flux TS sauvegardé dans {out_file}")
 
-            print(f"  Aperçu des 5 premiers paquets :")
-            for i in range(min(5, n_packets)):
-                hdr = ts[i*TS_PACKET_SIZE:i*TS_PACKET_SIZE+3]
-                print(f"    Paquet {i} : {hdr.hex()}")
+        print(f"  Aperçu des 5 premiers paquets :")
+        for i in range(min(5, n_packets)):
+            hdr = ts[i*TS_PACKET_SIZE:i*TS_PACKET_SIZE+3]
+            print(f"    Paquet {i} : {hdr.hex()}")
     else:
-        print(f">>> Aucun flux MPEG-TS détecté (score={best['score']} < {MIN_CONSECUTIVE}) <<<")
+        print(f">>> Aucun flux MPEG-TS détecté "
+              f"(score={result.score} < {MIN_CONSECUTIVE}) <<<")

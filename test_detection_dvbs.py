@@ -14,6 +14,7 @@ Les 5 rendements de codage DVB-S (1/2, 2/3, 3/4, 5/6, 7/8) sont testés sur
 **10 cas chacun**, avec une phase et un décalage de bits tirés au hasard à
 chaque cas. S'y ajoutent 10 cas de **QPSK sans structure DVB-S** (ni codage
 convolutif, ni RS, ni entrelacement, ni tramage) qui doivent être rejetés,
+un test du contrat de la détection globale (flag DVB-S, rendement, octets TS)
 et un test de bout en bout via la ligne de commande.
 
 La suite se termine par une matrice de confusion : lignes = rendement émis
@@ -72,19 +73,19 @@ def _reset_matrices():
     NON_DVBS["rejected"] = 0
 
 
-def _record_rate(true_rate, best):
+def _record_rate(true_rate, result):
     """Enregistre le rendement prédit (ou un rejet) pour un signal DVB-S."""
     row = RATE_INDEX[true_rate]
-    detected = (best["score"] >= det.MIN_CONSECUTIVE
-                and best["code_rate"] in RATE_INDEX)
-    column = RATE_INDEX[best["code_rate"]] if detected else N_RATES
+    detected = result.is_dvbs and result.code_rate in RATE_INDEX
+    column = RATE_INDEX[result.code_rate] if detected else N_RATES
     RATE_MATRIX[row, column] += 1
 
 
-def _record_non_dvbs(detected, best):
+def _record_non_dvbs(result):
     """Enregistre le cas QPSK sans structure DVB-S."""
-    if detected and best["code_rate"] in RATE_INDEX:
-        column = RATE_INDEX[best["code_rate"]]
+    detected = result.is_dvbs
+    if detected and result.code_rate in RATE_INDEX:
+        column = RATE_INDEX[result.code_rate]
     else:
         column = N_RATES
     RATE_MATRIX[NON_DVBS_ROW, column] += 1
@@ -311,26 +312,31 @@ def test_detector_cases():
         symbols = sim.full_tx_chain(
             source, phase, shift, snr_db=SNR_DB, seed=100 + case
         )
-        best = det.detect_symbols(symbols, verbose=False)
-        _require(best["score"] == n_packets,
-                 f"cas {case + 1}/{N_CASES} : chaîne={best['score']}, "
+        result = det.detect_symbols(symbols, verbose=False)
+        _require(result.is_dvbs,
+                 f"cas {case + 1}/{N_CASES} : DVB-S non détecté")
+        _require(result.score == n_packets,
+                 f"cas {case + 1}/{N_CASES} : chaîne={result.score}, "
                  f"attendu={n_packets}")
-        _require((best["phase"], best["bit_shift"], best["code_rate"])
+        _require((result.phase, result.bit_shift, result.code_rate)
                  == (phase, shift, "1/2"),
                  f"cas {case + 1}/{N_CASES} : hypothèse="
-                 f"{best['phase']}/{best['bit_shift']}/{best['code_rate']}, "
+                 f"{result.phase}/{result.bit_shift}/{result.code_rate}, "
                  f"attendu {phase}/{shift}/1/2")
-        _require(det.extract_ts(best) == source,
+        _require(result.ts_bytes == source,
                  f"cas {case + 1}/{N_CASES} : TS extrait différent")
         last_symbols, last_phase, last_shift = symbols, phase, shift
 
     # Le balayage complet doit donner le même résultat que le préfiltrage.
-    best_full = det.detect_symbols(last_symbols, verbose=False, screening=False)
-    _require((best_full["score"], best_full["phase"],
-              best_full["bit_shift"], best_full["code_rate"])
+    result_full = det.detect_symbols(
+        last_symbols, verbose=False, screening=False
+    )
+    _require(result_full.is_dvbs
+             and (result_full.score, result_full.phase,
+                  result_full.bit_shift, result_full.code_rate)
              == (n_packets, last_phase, last_shift, "1/2"),
              "repli balayage complet : résultat différent du préfiltrage")
-    _require(det.extract_ts(best_full) == source,
+    _require(result_full.ts_bytes == source,
              "repli balayage complet : TS extrait différent")
 
 
@@ -352,20 +358,63 @@ def test_code_rate_cases():
                 source, phase, shift, snr_db=SNR_DB,
                 seed=seed, code_rate=rate,
             )
-            best = det.detect_symbols(symbols, verbose=False)
-            _record_rate(rate, best)
+            result = det.detect_symbols(symbols, verbose=False)
+            _record_rate(rate, result)
 
             label = f"rendement {rate}, cas {case + 1}/{N_CASES}"
-            _require(best["score"] == n_packets,
-                     f"{label} : chaîne={best['score']}, "
+            _require(result.is_dvbs, f"{label} : DVB-S non détecté")
+            _require(result.score == n_packets,
+                     f"{label} : chaîne={result.score}, "
                      f"attendu={n_packets}")
-            _require((best["phase"], best["bit_shift"], best["code_rate"])
+            _require((result.phase, result.bit_shift, result.code_rate)
                      == (phase, shift, rate),
                      f"{label} : hypothèse="
-                     f"{best['phase']}/{best['bit_shift']}/{best['code_rate']}"
+                     f"{result.phase}/{result.bit_shift}/{result.code_rate}"
                      f", attendu {phase}/{shift}/{rate}")
-            _require(det.extract_ts(best) == source,
+            _require(result.ts_bytes == source,
                      f"{label} : TS extrait différent")
+
+
+# ---------------------------------------------------------------------------
+# 7 bis. Contrat de la fonction de détection globale
+# ---------------------------------------------------------------------------
+def test_detection_result_contract():
+    """Vérifie les trois champs retournés par detect_symbols()."""
+    np.random.seed(42)
+    source = sim.generate_ts_packets(1)  # 8 paquets
+    rng = np.random.default_rng(123)
+
+    # --- Signal DVB-S valide ---
+    rate = str(rng.choice(RATE_LABELS))
+    phase = int(rng.choice(det.PHASES))
+    shift = int(rng.integers(0, 8))
+    symbols = sim.full_tx_chain(
+        source, phase, shift, snr_db=SNR_DB, seed=555, code_rate=rate
+    )
+    result = det.detect_symbols(symbols, verbose=False)
+
+    _require(result.is_dvbs is True, "DVB-S valide : flag à False")
+    _require(result.code_rate == rate,
+             f"DVB-S valide : rendement {result.code_rate}, attendu {rate}")
+    _require(isinstance(result.ts_bytes, bytes),
+             "DVB-S valide : ts_bytes n'est pas de type bytes")
+    _require(len(result.ts_bytes) % det.TS_PACKET_SIZE == 0,
+             "DVB-S valide : ts_bytes n'est pas un multiple de 188 octets")
+    _require(result.ts_bytes == source,
+             "DVB-S valide : octets TS différents de la source")
+
+    # --- QPSK sans structure DVB-S ---
+    np.random.seed(777)
+    bits = np.random.randint(0, 2, 2 * 40000, dtype=np.uint8)
+    symbols = sim.qpsk_modulate(bits, phase_deg=phase)
+    symbols = sim.add_noise(symbols, snr_db=SNR_DB)
+    result = det.detect_symbols(symbols, verbose=False)
+
+    _require(result.is_dvbs is False, "QPSK non DVB-S : flag à True")
+    _require(result.code_rate is None,
+             f"QPSK non DVB-S : rendement inattendu {result.code_rate}")
+    _require(result.ts_bytes is None,
+             "QPSK non DVB-S : ts_bytes devrait être None")
 
 
 # ---------------------------------------------------------------------------
@@ -387,13 +436,12 @@ def test_non_dvbs_qpsk_cases():
         symbols = sim.qpsk_modulate(bits, phase_deg=phase)
         symbols = sim.add_noise(symbols, snr_db=SNR_DB)
 
-        best = det.detect_symbols(symbols, verbose=False)
-        detected = best["score"] >= det.MIN_CONSECUTIVE
-        _record_non_dvbs(detected, best)
-        _require(not detected,
+        result = det.detect_symbols(symbols, verbose=False)
+        _record_non_dvbs(result)
+        _require(not result.is_dvbs,
                  f"cas {case + 1}/{N_CASES} : faux positif QPSK sans "
-                 f"structure DVB-S (score={best['score']}, "
-                 f"rendement={best['code_rate']}, phase={phase}, shift={shift})")
+                 f"structure DVB-S (score={result.score}, "
+                 f"rendement={result.code_rate}, phase={phase}, shift={shift})")
 
 
 # ---------------------------------------------------------------------------
@@ -469,6 +517,8 @@ def run_tests():
          test_detector_cases, N_CASES),
         (f"rendements de codage ({N_RATES * N_CASES} cas)",
          test_code_rate_cases, N_RATES * N_CASES),
+        ("contrat de détection (flag, rendement, TS)",
+         test_detection_result_contract, None),
         (f"QPSK sans structure DVB-S rejeté ({N_CASES} cas)",
          test_non_dvbs_qpsk_cases, N_CASES),
         ("bout en bout CLI (valide + invalide)", test_end_to_end_cli, None),

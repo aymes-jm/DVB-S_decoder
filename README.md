@@ -108,6 +108,29 @@ le cache `__pycache__` rend les exécutions suivantes immédiates.
 
 Le détecteur écrit le flux extrait dans `<nom>_extrait.ts`.
 
+### API Python
+
+La fonction de détection globale renvoie un objet `DetectionResult` :
+
+```python
+import detecteur_dvbs as det
+
+result = det.detect("signal_dvbs_valide.bin")
+# ou : result = det.detect_symbols(symboles_iq)
+
+result.is_dvbs    # True / False
+result.code_rate  # "1/2", "2/3", "3/4", "5/6", "7/8" ou None
+result.ts_bytes   # trames MPEG-TS décodées (bytes, paquets de 188) ou None
+```
+
+Les champs `phase`, `bit_shift`, `score`, `start` et `total_sync` sont
+également disponibles pour le diagnostic.
+
+```python
+if result.is_dvbs:
+    print(result.code_rate, len(result.ts_bytes) // 188, "paquets")
+```
+
 ## Tests
 
 ```bash
@@ -127,7 +150,9 @@ Chaque type de décodeur est testé sur **10 cas** aléatoires déterministes :
 8. les **5 rendements de codage** (1/2, 2/3, 3/4, 5/6, 7/8), avec **10 cas
    chacun** : phase et décalage de bits tirés au hasard à chaque cas ;
 9. **10 cas de QPSK sans structure DVB-S** (ni codage convolutif, ni RS, ni
-   entrelacement, ni tramage) qui doivent être rejetés.
+   entrelacement, ni tramage) qui doivent être rejetés ;
+10. le contrat de la fonction globale : `is_dvbs`, `code_rate` et `ts_bytes`
+    (octets TS, multiple de 188).
 
 Le SNR de test est un **paramètre global** en tête de `test_detection_dvbs.py` :
 
