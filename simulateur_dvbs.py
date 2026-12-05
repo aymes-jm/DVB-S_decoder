@@ -15,6 +15,8 @@ Les symboles produits sont ceux à l'instant de décision : le filtrage SRRC
 et la synchronisation de rythme sont supposés déjà réalisés en amont.
 """
 
+import argparse
+
 import numpy as np
 from reedsolo import RSCodec
 from commpy import Trellis, ConvolutionalEncoder
@@ -194,6 +196,15 @@ def full_tx_chain(ts_bytes, phase_deg, bit_shift, snr_db, seed, code_rate="1/2")
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(
+        description="Génère les signaux IQ DVB-S de test."
+    )
+    parser.add_argument(
+        "--snr", type=float, default=8.0,
+        help="SNR de test en dB (défaut : 8,0)",
+    )
+    args = parser.parse_args()
+
     np.random.seed(42)
 
     # === Cas valide ===
@@ -204,9 +215,9 @@ if __name__ == "__main__":
     bit_shift = int(np.random.randint(0, 8))
     code_rate = "1/2"
     print(f"Paramètres aléatoires : phase={phase}°, bit_shift={bit_shift}, "
-          f"rendement={code_rate}")
+          f"rendement={code_rate}, SNR={args.snr:.1f} dB")
 
-    noisy = full_tx_chain(ts_data, phase, bit_shift, snr_db=8.0, seed=1,
+    noisy = full_tx_chain(ts_data, phase, bit_shift, snr_db=args.snr, seed=1,
                           code_rate=code_rate)
     save_iq("signal_dvbs_valide.bin", noisy)
     print(f"Fichier signal_dvbs_valide.bin généré ({len(noisy)} symboles)")
@@ -215,6 +226,7 @@ if __name__ == "__main__":
     random_bytes = np.random.bytes(len(ts_data))
     phase2 = int(np.random.choice([0, 90, 180, 270]))
     bit_shift2 = int(np.random.randint(0, 8))
-    noisy_rand = full_tx_chain(random_bytes, phase2, bit_shift2, snr_db=8.0, seed=2)
+    noisy_rand = full_tx_chain(random_bytes, phase2, bit_shift2,
+                               snr_db=args.snr, seed=2)
     save_iq("signal_dvbs_invalide.bin", noisy_rand)
     print("Fichier signal_dvbs_invalide.bin généré")

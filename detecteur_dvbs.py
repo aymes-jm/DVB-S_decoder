@@ -23,9 +23,11 @@ Rendements DVB-S : 1/2, 2/3, 3/4, 5/6 et 7/8. Le flux reçu est dépoinçonné
 avant le Viterbi ; les positions supprimées à l'émission sont marquées comme
 effacements (le Viterbi les ignore).
 
-Viterbi : implémentation Numba qui calcule les métriques de branche à la
-volée (pas de tableau (n_symbols, 64, 2, 2)), avec repli sur `commpy` si
-Numba n'est pas installé. Les deux produisent des bits identiques.
+Viterbi : implémentation Numba à décision souple (soft decision) qui calcule
+les métriques de branche à la volée (pas de tableau (n_symbols, 64, 2, 2)).
+La version dure est conservée pour la comparaison avec `commpy`. Les deux
+produisent des bits identiques à entrée dure ; la version souple exploite
+l'amplitude des symboles QPSK et améliore la sensibilité.
 
 Après décodage complet, on cherche la plus longue chaîne de sync bytes
 0x47/0xB8 espacés de 188 octets. Le seuil de décision est de 5 paquets
@@ -175,6 +177,79 @@ def viterbi_hard(bits):
     return viterbi_decode(trellis, bits, mode="hard", terminated=False)
 
 
+@njit(cache=True)
+def _viterbi_soft_numba(next_state, output_bits, soft_bits, mask):
+    """
+    Viterbi à décision souple (soft decision) avec effacements.
+
+    `soft_bits` contient une valeur souple par bit : positive pour un bit 0,
+    négative pour un bit 1 (avec la convention QPSK : Q -> bit 0, I -> bit 1).
+    Le logarithme de vraisemblance n'est pas nécessaire : minimiser
+    `-soft * symbole_attendu` équivaut à la distance euclidienne au point de
+    constellation, à une constante près indépendante de la branche.
+
+    `mask == 0` marque une position poinçonnée (effacement), ignorée dans la
+    métrique.
+    """
+    n_states = next_state.shape[0]
+    n_symbols = soft_bits.size // 2
+    inf = 1.0e30
+
+    path_metric = np.full(n_states, inf)
+    path_metric[0] = 0.0
+    new_metric = np.full(n_states, inf)
+    predecessor = np.empty((n_symbols, n_states), np.int16)
+    input_bit = np.empty((n_symbols, n_states), np.int8)
+
+    for t in range(n_symbols):
+        s0 = soft_bits[2 * t]
+        s1 = soft_bits[2 * t + 1]
+        m0 = mask[2 * t]
+        m1 = mask[2 * t + 1]
+        for s in range(n_states):
+            new_metric[s] = inf
+        for s in range(n_states):
+            pm = path_metric[s]
+            if pm >= inf:
+                continue
+            for b in range(2):
+                ns = next_state[s, b]
+                dist = 0.0
+                if m0 != 0:
+                    # Bit attendu 0 -> +1, bit attendu 1 -> -1.
+                    dist -= s0 * (1 - 2 * output_bits[s, b, 0])
+                if m1 != 0:
+                    dist -= s1 * (1 - 2 * output_bits[s, b, 1])
+                cand = pm + dist
+                if cand < new_metric[ns]:
+                    new_metric[ns] = cand
+                    predecessor[t, ns] = s
+                    input_bit[t, ns] = b
+        tmp = path_metric
+        path_metric = new_metric
+        new_metric = tmp
+
+    state = 0
+    best = path_metric[0]
+    for s in range(1, n_states):
+        if path_metric[s] < best:
+            best = path_metric[s]
+            state = s
+
+    out = np.empty(n_symbols, np.int8)
+    for t in range(n_symbols - 1, -1, -1):
+        out[t] = input_bit[t, state]
+        state = predecessor[t, state]
+    return out
+
+
+def viterbi_soft(soft_bits, mask):
+    """Viterbi souple avec masque d'effacement (Numba si disponible)."""
+    soft_bits = np.ascontiguousarray(soft_bits, dtype=np.float32)
+    mask = np.ascontiguousarray(mask, dtype=np.uint8)
+    return _viterbi_soft_numba(_NEXT_STATE, _OUTPUT_BITS, soft_bits, mask)
+
+
 def read_iq(filename):
     raw = np.fromfile(filename, dtype='<f4')
     return raw[0::2] + 1j * raw[1::2]
@@ -194,23 +269,39 @@ def qpsk_demodulate(symbols, phase_deg):
     return bits
 
 
-def depuncture(bits, code_rate):
+def qpsk_soft_demodulate(symbols, phase_deg):
     """
-    Réinsère des effacements pour reconstruire le flux à rendement 1/2.
+    Démodulation QPSK souple.
 
-    Retourne `(bits_dépoinçonnés, masque)`. `masque == 1` indique un bit
-    réellement reçu ; `masque == 0` marque une position supprimée à
-    l'émission, que le Viterbi doit ignorer.
+    Retourne une valeur souple par bit, dans le même ordre que
+    `qpsk_demodulate` : Q pour le premier bit de la paire (bit 0), I pour le
+    second (bit 1). Le signe porte la décision dure (positif -> 0, négatif ->
+    1) et l'amplitude la confiance.
+    """
+    theta = np.deg2rad(-phase_deg)
+    symbols_rot = symbols * np.exp(1j * theta)
+    soft = np.empty(2 * len(symbols_rot), dtype=np.float32)
+    soft[0::2] = symbols_rot.imag
+    soft[1::2] = symbols_rot.real
+    return soft
 
-    Les motifs sont lus par blocs d'une période complète : les bits reçus
-    remplissent, dans l'ordre, les positions conservées du motif DVB-S.
+
+def _depuncture(values, code_rate):
+    """
+    Réinsère des effacements dans un flux quelconque (bits ou valeurs
+    souples) pour reconstruire le flux à rendement 1/2.
+
+    Retourne `(valeurs_dépoinçonnées, masque)`, où `masque == 1` indique une
+    position réellement reçue. La valeur placée aux positions poinçonnées est
+    neutre (0) et sera ignorée grâce au masque.
     """
     if code_rate not in PUNCTURE_PATTERNS:
         raise ValueError(f"rendement inconnu : {code_rate}")
 
+    values = np.asarray(values)
     if code_rate == "1/2":
-        arr = np.ascontiguousarray(bits, dtype=np.uint8)
-        return arr, np.ones_like(arr)
+        arr = np.ascontiguousarray(values)
+        return arr, np.ones(arr.shape, dtype=np.uint8)
 
     x_pattern, y_pattern = PUNCTURE_PATTERNS[code_rate]
     period = len(x_pattern)
@@ -225,21 +316,27 @@ def depuncture(bits, code_rate):
     slots = np.asarray(slots, dtype=np.int64)
     n_keep = len(slots)
 
-    n_blocks = len(bits) // n_keep
+    n_blocks = len(values) // n_keep
     if n_blocks == 0:
-        empty = np.zeros(0, dtype=np.uint8)
-        return empty, empty.copy()
+        empty = np.zeros(0, dtype=values.dtype)
+        return empty, np.zeros(0, dtype=np.uint8)
 
-    values = np.asarray(bits[:n_blocks * n_keep], dtype=np.uint8)
+    received = np.ascontiguousarray(values[:n_blocks * n_keep])
     n_out = n_blocks * 2 * period
-    out = np.zeros(n_out, dtype=np.uint8)
+    out = np.zeros(n_out, dtype=values.dtype)
     mask = np.zeros(n_out, dtype=np.uint8)
     positions = (
         np.arange(n_blocks, dtype=np.int64)[:, None] * (2 * period)
         + slots[None, :]
     ).ravel()
-    out[positions] = values
+    out[positions] = received
     mask[positions] = 1
+    return out, mask
+
+
+def depuncture(bits, code_rate):
+    """Version binaire de `_depuncture` (conservée pour les tests)."""
+    out, mask = _depuncture(np.asarray(bits, dtype=np.uint8), code_rate)
     return out, mask
 
 
@@ -383,16 +480,16 @@ def prefix_sync_scores(symbols):
 
     scores = []
     for phase_deg in PHASES:
-        coded = qpsk_demodulate(prefix, phase_deg)
+        soft_full = qpsk_soft_demodulate(prefix, phase_deg)
         for bit_shift in range(8):
-            shifted = coded[bit_shift:]
+            shifted = soft_full[bit_shift:]
             for code_rate in CODE_RATES:
-                bits, mask = depuncture(shifted, code_rate)
-                n_bytes = len(bits) // 8
+                soft, mask = _depuncture(shifted, code_rate)
+                n_bytes = len(soft) // 8
                 if n_bytes < 2 * RS_PACKET_SIZE:
                     continue
-                v_bits = viterbi_erasure(
-                    bits[:n_bytes * 8], mask[:n_bytes * 8]
+                v_bits = viterbi_soft(
+                    soft[:n_bytes * 8], mask[:n_bytes * 8]
                 )
                 v_bytes = np.packbits(v_bits).tobytes()
                 n_sync, run = _score_sync_pattern(v_bytes, PREFIX_PACKETS)
@@ -408,18 +505,21 @@ def decode_chain(symbols, phase_deg, bit_shift, code_rate):
     """
     Chaîne de décodage complète pour une hypothèse
     (phase, décalage de bits, rendement de codage).
+
+    La démodulation produit des valeurs souples ; le Viterbi en tire une
+    décision dure, puis la chaîne désentrelace et décode RS.
     """
-    coded_bits = qpsk_demodulate(symbols, phase_deg)
-    shifted = coded_bits[bit_shift:]
-    bits, mask = depuncture(shifted, code_rate)
-    num_bytes = len(bits) // 8
+    soft_full = qpsk_soft_demodulate(symbols, phase_deg)
+    shifted = soft_full[bit_shift:]
+    soft, mask = _depuncture(shifted, code_rate)
+    num_bytes = len(soft) // 8
     if num_bytes < RS_PACKET_SIZE * MIN_CONSECUTIVE:
         return None, None, 0, 0
 
-    bits = bits[:num_bytes * 8]
+    soft = soft[:num_bytes * 8]
     mask = mask[:num_bytes * 8]
     try:
-        v_bits = viterbi_erasure(bits, mask)
+        v_bits = viterbi_soft(soft, mask)
     except Exception:
         return None, None, 0, 0
     if v_bits is None or len(v_bits) < 100:

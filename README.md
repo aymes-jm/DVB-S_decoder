@@ -25,9 +25,9 @@ TS 188 o
 ```
 préfiltrage : 4 phases x 8 décalages x 5 rendements (160 hypothèses)
   -> 3 meilleures hypothèses seulement
-     -> démodulation QPSK dure (mapping Gray)
+     -> démodulation QPSK souple (une valeur par bit, signe = décision)
      -> dépoinçonnage (positions non transmises marquées comme effacements)
-     -> Viterbi avec effacements (Numba, repli commpy)
+     -> Viterbi souple avec effacements (Numba)
      -> désentrelacement (+ flush de 2244 octets)
      -> RS(204,188)
      -> recherche de la plus longue chaîne de sync bytes 0x47/0xB8 espacés de 188
@@ -47,9 +47,14 @@ effacements : le Viterbi ignore ces positions au lieu de leur faire confiance.
 Le rendement est ainsi identifié en même temps que la phase et le décalage.
 
 Le Viterbi Numba calcule les métriques de branche à la volée, là où `commpy`
-alloue un tableau `(n_symbols, 64, 2, 2)` qui domine le temps de calcul. Avec
-un masque d’effacement entièrement à 1, les deux implémentations produisent
-des bits identiques.
+alloue un tableau `(n_symbols, 64, 2, 2)` qui domine le temps de calcul.
+
+Le détecteur utilise le **soft decision** : la démodulation QPSK fournit une
+valeur souple par bit (composante Q ou I, signe = décision dure, amplitude =
+confiance). Le Viterbi minimise donc une distance euclidienne au lieu d’une
+simple distance de Hamming, ce qui améliore sensiblement la sensibilité. La
+version dure reste disponible (`viterbi_hard`) pour la comparaison avec
+`commpy` ; à entrée dure, les deux produisent des bits identiques.
 
 ## Fichiers
 
@@ -68,9 +73,9 @@ python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 ```
 
-`requirements.txt` utilise `commpy[fast]` (Viterbi accéléré par Numba). Le
-détecteur fonctionne aussi sans Numba : il retombe alors sur `commpy`, plus
-lent mais correct.
+`requirements.txt` utilise `commpy[fast]`, qui installe Numba. Sans Numba, le
+Viterbi souple s’exécute en Python pur (correct mais lent) ; le Viterbi dur
+retombe sur `commpy`.
 
 ## Performances
 
@@ -79,11 +84,11 @@ imports Python exclus :
 
 | Chemin | Temps |
 |---|---:|
-| Détection complète avec préfiltrage (160 hypothèses) | ~0,7 s |
-| Balayage complet (repli, early exit) | ~3,2 s |
+| Détection complète avec préfiltrage (160 hypothèses) | ~0,9 s |
+| Balayage complet (repli, early exit) | ~3,6 s |
 | Ancienne version (`commpy` seul, 32 hypothèses, rendement 1/2) | ~16,8 s |
 
-La ligne de commande complète prend ~1,7 s sur le flux valide (~2,0 s sur le
+La ligne de commande complète prend ~1,8 s sur le flux valide (~2,0 s sur le
 flux invalide), dont ~0,9 s d’imports (`numpy`, `commpy`, `reedsolo`,
 `numba`). La première exécution après installation compile le Viterbi Numba ;
 le cache `__pycache__` rend les exécutions suivantes immédiates.
@@ -112,29 +117,42 @@ Le détecteur écrit le flux extrait dans `<nom>_extrait.ts`.
 Chaque type de décodeur est testé sur **10 cas** aléatoires déterministes :
 
 1. démodulateur QPSK (réciprocité du mapping Gray, 4 phases) ;
-2. décodeurs Viterbi Numba **et** `commpy` (bits identiques, message retrouvé) ;
-3. désentrelaceur convolutif (10 longueurs/paquets différents) ;
-4. décodeur Reed-Solomon RS(204,188) avec 0 à 8 octets erronés par paquet ;
-5. désembrouilleur DVB-S (PRBS + `0xB8` → `0x47`) ;
-6. détecteur complet sur 10 signaux DVB-S au rendement 1/2 ;
-7. les **5 rendements de codage** (1/2, 2/3, 3/4, 5/6, 7/8), avec **10 cas
+2. Viterbi dur Numba **vs** `commpy` (bits identiques, message retrouvé) ;
+3. Viterbi **souple** (message retrouvé sans bruit, puis moins d’erreurs que
+   le dur sur un flux bruité à `VITERBI_SNR_DB`) ;
+4. désentrelaceur convolutif (10 longueurs/paquets différents) ;
+5. décodeur Reed-Solomon RS(204,188) avec 0 à 8 octets erronés par paquet ;
+6. désembrouilleur DVB-S (PRBS + `0xB8` → `0x47`) ;
+7. détecteur complet sur 10 signaux DVB-S au rendement 1/2 ;
+8. les **5 rendements de codage** (1/2, 2/3, 3/4, 5/6, 7/8), avec **10 cas
    chacun** : phase et décalage de bits tirés au hasard à chaque cas ;
-8. **10 cas de QPSK valide non DVB-S** qui doivent être rejetés.
+9. **10 cas de QPSK sans structure DVB-S** (ni codage convolutif, ni RS, ni
+   entrelacement, ni tramage) qui doivent être rejetés.
+
+Le SNR de test est un **paramètre global** en tête de `test_detection_dvbs.py` :
+
+```python
+SNR_DB = 8.0
+```
+
+Il est utilisé par tous les tests de détection et transmis au simulateur
+(`simulateur_dvbs.py --snr <valeur>`) pour régénérer les fixtures de la CLI.
+Le test de stress du Viterbi souple se place à `VITERBI_SNR_DB = SNR_DB - 6`.
 
 S’y ajoute le bout en bout via la CLI : détection du fichier valide, rendement
 1/2 identifié, égalité octet-à-octet avec le TS source, et rejet du fichier
 invalide.
 
-Le script termine par une **matrice de confusion des rendements** :
+Le script termine par une **matrice de confusion** :
 
-- **lignes** = rendement émis (1/2, 2/3, 3/4, 5/6, 7/8) ;
+- **lignes** = signal émis : les 5 rendements, plus une ligne `Non DVB-S` ;
 - **colonnes** = rendement prédit, plus une colonne `Rejet` ;
-- diagonale = rendement correctement identifié ; colonne `Rejet` = flux DVB-S
-  manqué.
+- diagonale = rendement correctement identifié ; `Non DVB-S → Rejet` = QPSK
+  sans structure DVB-S correctement rejeté.
 
-Elle est agrégée sur les 50 cas dédiés (10 par rendement). Le script affiche
-aussi l’exactitude par rendement et le nombre de QPSK non DVB-S correctement
-rejetés (10/10).
+Elle est agrégée sur 60 cas : 50 détections DVB-S (10 par rendement) et
+10 QPSK non DVB-S. Le script affiche aussi l’exactitude par rendement et le
+taux de rejet des QPSK non DVB-S.
 
 ## Notes
 
@@ -147,6 +165,7 @@ rejetés (10/10).
   structure DVB-S.
 - Les motifs de poinçonnage suivent EN 300 421 : `1/2`, `2/3`, `3/4`, `5/6`,
   `7/8`. Les bits supprimés sont traités comme des effacements par le Viterbi.
-- À 8 dB, le rendement 7/8 est en limite du code (quelques erreurs résiduelles
-  possibles sur le dernier paquet). Les tests dédiés aux rendements utilisent
-  10 dB pour vérifier l’identification et l’extraction sans erreur de payload.
+- Le Viterbi souple exploite l’amplitude des symboles QPSK. À 8 dB, il décode
+  correctement le rendement 7/8, ce que le Viterbi dur ne garantissait pas.
+- Le SNR des tests est piloté par `SNR_DB` ; le simulateur accepte l’option
+  `--snr` pour générer des fixtures à un autre niveau de bruit.

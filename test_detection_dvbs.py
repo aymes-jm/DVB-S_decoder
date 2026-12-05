@@ -4,7 +4,7 @@ Tests du détecteur DVB-S.
 Chaque type de décodeur est testé sur 10 cas aléatoires déterministes :
 
     1. démodulateur QPSK ;
-    2. décodeur Viterbi, versions Numba et commpy ;
+    2. décodeurs Viterbi dur (Numba vs commpy) et souple ;
     3. désentrelaceur convolutif ;
     4. décodeur Reed-Solomon RS(204,188) ;
     5. désembrouilleur DVB-S (PRBS + 0xB8 -> 0x47) ;
@@ -12,11 +12,16 @@ Chaque type de décodeur est testé sur 10 cas aléatoires déterministes :
 
 Les 5 rendements de codage DVB-S (1/2, 2/3, 3/4, 5/6, 7/8) sont testés sur
 **10 cas chacun**, avec une phase et un décalage de bits tirés au hasard à
-chaque cas. S'y ajoutent 10 cas de QPSK valide **non DVB-S** qui doivent être
-rejetés, et un test de bout en bout via la ligne de commande.
+chaque cas. S'y ajoutent 10 cas de **QPSK sans structure DVB-S** (ni codage
+convolutif, ni RS, ni entrelacement, ni tramage) qui doivent être rejetés,
+et un test de bout en bout via la ligne de commande.
 
-La suite se termine par une matrice de confusion des rendements : lignes =
-rendement émis, colonnes = rendement prédit (plus une colonne « Rejet »).
+La suite se termine par une matrice de confusion : lignes = rendement émis
+(plus une ligne « Non DVB-S »), colonnes = rendement prédit (plus une colonne
+« Rejet »).
+
+Le SNR de test est un paramètre global, `SNR_DB`, utilisé par tous les tests
+de détection et par la génération des fixtures de la CLI.
 
 Hypothèse du détecteur : les symboles IQ sont déjà synchronisés et filtrés
 SRRC ; ils correspondent au symbole à l'instant de décision.
@@ -37,13 +42,22 @@ VALID = "signal_dvbs_valide.bin"
 INVALID = "signal_dvbs_invalide.bin"
 N_CASES = 10
 
-# Matrice de confusion des rendements : 5 rendements + colonne « rejet ».
+# ===========================================================================
+# Configuration de test : modifier cette valeur pour changer le SNR partout.
+# ===========================================================================
+SNR_DB = 8.0
+
+# SNR du test de stress du Viterbi souple (plus sévère que la détection).
+VITERBI_SNR_DB = SNR_DB - 6.0
+
+# Matrice : 5 rendements + ligne « Non DVB-S » ; 5 rendements + colonne rejet.
 RATE_LABELS = list(det.CODE_RATES)
 N_RATES = len(RATE_LABELS)
 RATE_INDEX = {rate: i for i, rate in enumerate(RATE_LABELS)}
-RATE_MATRIX = np.zeros((N_RATES, N_RATES + 1), dtype=int)
+NON_DVBS_ROW = N_RATES
+RATE_MATRIX = np.zeros((N_RATES + 1, N_RATES + 1), dtype=int)
 
-# Signaux QPSK valides mais non DVB-S : doivent tous être rejetés.
+# Compteur dédié au cas QPSK sans structure DVB-S.
 NON_DVBS = {"total": 0, "rejected": 0}
 
 
@@ -67,7 +81,13 @@ def _record_rate(true_rate, best):
     RATE_MATRIX[row, column] += 1
 
 
-def _record_non_dvbs(detected):
+def _record_non_dvbs(detected, best):
+    """Enregistre le cas QPSK sans structure DVB-S."""
+    if detected and best["code_rate"] in RATE_INDEX:
+        column = RATE_INDEX[best["code_rate"]]
+    else:
+        column = N_RATES
+    RATE_MATRIX[NON_DVBS_ROW, column] += 1
     NON_DVBS["total"] += 1
     if not detected:
         NON_DVBS["rejected"] += 1
@@ -79,36 +99,44 @@ def _percent(numerator, denominator):
     return f"{100 * numerator / denominator:.1f}".replace(".", ",") + " %"
 
 
-def _print_rate_matrix():
-    correct = int(np.trace(RATE_MATRIX[:, :N_RATES]))
-    total = int(RATE_MATRIX.sum())
-    rejected = int(RATE_MATRIX[:, N_RATES].sum())
+def _snr_label(value):
+    return f"{value:.1f}".replace(".", ",") + " dB"
 
-    print("\n=== Matrice de confusion — rendements de codage ===")
-    print("Lignes = rendement émis, colonnes = rendement prédit "
+
+def _print_rate_matrix():
+    correct = sum(RATE_MATRIX[i, i] for i in range(N_RATES))
+    correct += RATE_MATRIX[NON_DVBS_ROW, N_RATES]
+    total = int(RATE_MATRIX.sum())
+    wrong_rejections = int(RATE_MATRIX[:N_RATES, N_RATES].sum())
+
+    print("\n=== Matrice de confusion — rendements et QPSK non DVB-S ===")
+    print(f"SNR de test : {_snr_label(SNR_DB)}")
+    print("Lignes = signal émis, colonnes = prédiction "
           "(· = 0, Rejet = aucun flux)")
     header = (f"{'Réel \\ Prédit':<16}"
               + "".join(f"{label:>8}" for label in RATE_LABELS)
               + f"{'Rejet':>8}")
     print(header)
-    for row, label in enumerate(RATE_LABELS):
+    row_labels = RATE_LABELS + ["Non DVB-S"]
+    for row, label in enumerate(row_labels):
         cells = "".join(
             "       ·" if value == 0 else f"{value:>8}"
             for value in RATE_MATRIX[row]
         )
         print(f"{label:<16}{cells}")
 
-    print(f"\nCas DVB-S évalués : {total} "
-          f"({N_CASES} par rendement)")
-    print(f"Rendements correctement identifiés : {correct}/{total} "
+    print(f"\nCas évalués : {total} "
+          f"({N_RATES * N_CASES} DVB-S + {N_CASES} non DVB-S)")
+    print(f"Décisions correctes : {correct}/{total} "
           f"({_percent(correct, total)})")
     print("Exactitude par rendement : " + "  ".join(
         f"{label} {RATE_MATRIX[i, i]}/{int(RATE_MATRIX[i].sum())}"
         for i, label in enumerate(RATE_LABELS)
     ))
-    print(f"Rejets à tort : {rejected}")
-    print(f"Non DVB-S (QPSK valide sans tramage) : "
-          f"{NON_DVBS['rejected']}/{NON_DVBS['total']} correctement rejetés")
+    print(f"Rejets à tort : {wrong_rejections}")
+    print(f"QPSK sans structure DVB-S correctement rejeté : "
+          f"{NON_DVBS['rejected']}/{NON_DVBS['total']} "
+          f"({_percent(NON_DVBS['rejected'], NON_DVBS['total'])})")
 
 
 def _run_detector(filename):
@@ -146,7 +174,7 @@ def test_qpsk_decoder_cases():
 
 
 # ---------------------------------------------------------------------------
-# 2. Décodeurs Viterbi : 10 cas (Numba + commpy)
+# 2. Décodeurs Viterbi : dur Numba/commpy (10 cas) et souple (10 cas)
 # ---------------------------------------------------------------------------
 def test_viterbi_decoder_cases():
     rng = np.random.default_rng(4242)
@@ -158,13 +186,50 @@ def test_viterbi_decoder_cases():
         decoded = det.viterbi_hard(coded)
         keep = n_bits - det.trellis.memory
         _require(np.array_equal(decoded[:keep], message[:keep]),
-                 f"cas {case + 1}/{N_CASES} : Viterbi Numba incorrect")
+                 f"cas {case + 1}/{N_CASES} : Viterbi dur Numba incorrect")
 
         reference = det.viterbi_decode(
             det.trellis, coded, mode="hard", terminated=False
         )
         _require(np.array_equal(decoded, reference),
-                 f"cas {case + 1}/{N_CASES} : Numba != commpy")
+                 f"cas {case + 1}/{N_CASES} : Numba dur != commpy")
+
+
+def test_soft_viterbi_cases():
+    rng = np.random.default_rng(9090)
+    sigma = 10 ** (-VITERBI_SNR_DB / 20)
+    soft_errors = 0
+    hard_errors = 0
+
+    for case in range(N_CASES):
+        n_bits = int(rng.integers(8000, 20000))
+        message = rng.integers(0, 2, n_bits, dtype=np.uint8)
+        coded = sim.conv_encode_bits(message)
+        keep = n_bits - det.trellis.memory
+
+        # Sans bruit : le Viterbi souple doit retrouver le message.
+        clean = (1 - 2 * coded).astype(np.float32)
+        decoded = det.viterbi_soft(
+            clean, np.ones_like(clean, dtype=np.uint8)
+        )
+        _require(np.array_equal(decoded[:keep], message[:keep]),
+                 f"cas {case + 1}/{N_CASES} : Viterbi souple incorrect "
+                 f"sans bruit")
+
+        # Avec bruit : le souple doit faire au moins aussi bien que le dur.
+        noise = (sigma * rng.standard_normal(len(clean))).astype(np.float32)
+        noisy_soft = clean + noise
+        noisy_hard = (noisy_soft < 0).astype(np.uint8)
+        decoded_soft = det.viterbi_soft(
+            noisy_soft, np.ones_like(noisy_soft, dtype=np.uint8)
+        )
+        decoded_hard = det.viterbi_hard(noisy_hard)
+        soft_errors += int(np.sum(decoded_soft[:keep] != message[:keep]))
+        hard_errors += int(np.sum(decoded_hard[:keep] != message[:keep]))
+
+    _require(soft_errors <= hard_errors,
+             f"Viterbi souple moins bon que le dur "
+             f"({soft_errors} vs {hard_errors} erreurs)")
 
 
 # ---------------------------------------------------------------------------
@@ -244,7 +309,7 @@ def test_detector_cases():
         phase = int(rng.choice(det.PHASES))
         shift = int(rng.integers(0, 8))
         symbols = sim.full_tx_chain(
-            source, phase, shift, snr_db=8.0, seed=100 + case
+            source, phase, shift, snr_db=SNR_DB, seed=100 + case
         )
         best = det.detect_symbols(symbols, verbose=False)
         _require(best["score"] == n_packets,
@@ -284,7 +349,7 @@ def test_code_rate_cases():
             shift = int(rng.integers(0, 8))
             seed = int(rng.integers(0, 2**31 - 1))
             symbols = sim.full_tx_chain(
-                source, phase, shift, snr_db=10.0,
+                source, phase, shift, snr_db=SNR_DB,
                 seed=seed, code_rate=rate,
             )
             best = det.detect_symbols(symbols, verbose=False)
@@ -304,12 +369,13 @@ def test_code_rate_cases():
 
 
 # ---------------------------------------------------------------------------
-# 8. QPSK valide non DVB-S : 10 cas qui doivent être rejetés
+# 8. QPSK sans structure DVB-S : 10 cas qui doivent être rejetés
 # ---------------------------------------------------------------------------
 def test_non_dvbs_qpsk_cases():
+    rng = np.random.default_rng(9000)
     for case in range(N_CASES):
-        phase = det.PHASES[case % len(det.PHASES)]
-        shift = case % 8
+        phase = int(rng.choice(det.PHASES))
+        shift = int(rng.integers(0, 8))
 
         np.random.seed(9000 + case)
         prefix = np.random.randint(0, 2, shift, dtype=np.uint8)
@@ -319,15 +385,15 @@ def test_non_dvbs_qpsk_cases():
             bits = np.concatenate([bits, np.zeros(1, dtype=np.uint8)])
 
         symbols = sim.qpsk_modulate(bits, phase_deg=phase)
-        symbols = sim.add_noise(symbols, snr_db=8.0)
+        symbols = sim.add_noise(symbols, snr_db=SNR_DB)
 
         best = det.detect_symbols(symbols, verbose=False)
         detected = best["score"] >= det.MIN_CONSECUTIVE
-        _record_non_dvbs(detected)
+        _record_non_dvbs(detected, best)
         _require(not detected,
-                 f"cas {case + 1}/{N_CASES} : faux positif QPSK non DVB-S "
-                 f"(score={best['score']}, rendement={best['code_rate']}, "
-                 f"phase={phase}, shift={shift})")
+                 f"cas {case + 1}/{N_CASES} : faux positif QPSK sans "
+                 f"structure DVB-S (score={best['score']}, "
+                 f"rendement={best['code_rate']}, phase={phase}, shift={shift})")
 
 
 # ---------------------------------------------------------------------------
@@ -341,7 +407,8 @@ def test_end_to_end_cli():
             out.unlink()
 
     result = subprocess.run(
-        [sys.executable, str(ROOT / "simulateur_dvbs.py")],
+        [sys.executable, str(ROOT / "simulateur_dvbs.py"),
+         "--snr", str(SNR_DB)],
         cwd=ROOT,
         capture_output=True,
         text=True,
@@ -388,8 +455,10 @@ def run_tests():
     tests = [
         (f"démodulateur QPSK ({N_CASES} cas)",
          test_qpsk_decoder_cases, N_CASES),
-        (f"décodeurs Viterbi Numba/commpy ({N_CASES} cas)",
+        (f"Viterbi dur Numba/commpy ({N_CASES} cas)",
          test_viterbi_decoder_cases, N_CASES),
+        (f"Viterbi souple ({N_CASES} cas)",
+         test_soft_viterbi_cases, N_CASES),
         (f"désentrelaceur ({N_CASES} cas)",
          test_deinterleaver_cases, N_CASES),
         (f"décodeur Reed-Solomon ({N_CASES} cas)",
@@ -400,11 +469,13 @@ def run_tests():
          test_detector_cases, N_CASES),
         (f"rendements de codage ({N_RATES * N_CASES} cas)",
          test_code_rate_cases, N_RATES * N_CASES),
-        (f"QPSK non DVB-S rejeté ({N_CASES} cas)",
+        (f"QPSK sans structure DVB-S rejeté ({N_CASES} cas)",
          test_non_dvbs_qpsk_cases, N_CASES),
         ("bout en bout CLI (valide + invalide)", test_end_to_end_cli, None),
     ]
     _reset_matrices()
+    print(f"Configuration : SNR de test = {_snr_label(SNR_DB)}, "
+          f"Viterbi souple = {_snr_label(VITERBI_SNR_DB)}")
     passed = 0
     for name, fn, cases in tests:
         print(f"\n--- {name} ---")
