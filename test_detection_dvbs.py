@@ -31,10 +31,57 @@ VALID = "signal_dvbs_valide.bin"
 INVALID = "signal_dvbs_invalide.bin"
 N_CASES = 10
 
+# Matrice de confusion de la détection : DVB-S présent vs absent.
+CONFUSION = {"TP": 0, "TN": 0, "FP": 0, "FN": 0}
+
 
 def _require(condition, message):
     if not condition:
         raise AssertionError(message)
+
+
+def _reset_confusion():
+    for key in CONFUSION:
+        CONFUSION[key] = 0
+
+
+def _record_decision(expected_dvb, detected):
+    if expected_dvb and detected:
+        CONFUSION["TP"] += 1
+    elif expected_dvb and not detected:
+        CONFUSION["FN"] += 1
+    elif not expected_dvb and detected:
+        CONFUSION["FP"] += 1
+    else:
+        CONFUSION["TN"] += 1
+
+
+def _print_confusion_matrix():
+    tp, tn = CONFUSION["TP"], CONFUSION["TN"]
+    fp, fn = CONFUSION["FP"], CONFUSION["FN"]
+    total = tp + tn + fp + fn
+
+    def ratio(numerator, denominator):
+        return numerator / denominator if denominator else 1.0
+
+    accuracy = ratio(tp + tn, total)
+    precision = ratio(tp, tp + fp)
+    recall = ratio(tp, tp + fn)
+
+    print("\n=== Matrice de confusion — détection DVB-S ===")
+    print(f"{'':24}{'Prédit DVB-S':>16}{'Prédit non DVB-S':>20}")
+    print(f"{'Réel DVB-S':<24}{f'TP = {tp}':>16}{f'FN = {fn}':>20}")
+    print(f"{'Réel non DVB-S':<24}{f'FP = {fp}':>16}{f'TN = {tn}':>20}")
+    def percent(value):
+        return f"{100 * value:.1f}".replace(".", ",") + " %"
+
+    print(f"\nCas évalués : {total}"
+          f"  ({tp + fn} DVB-S, {tn + fp} non DVB-S)")
+    print(f"Exactitude : {percent(accuracy)}"
+          f" | Précision : {percent(precision)}"
+          f" | Rappel : {percent(recall)}")
+    print("TP = DVB-S détecté, TN = non DVB-S rejeté, "
+          "FP = faux positif, FN = DVB-S manqué")
 
 
 def _run_detector(filename):
@@ -171,6 +218,7 @@ def test_detector_cases():
             source, phase, shift, snr_db=8.0, seed=100 + case
         )
         best = det.detect_symbols(symbols, verbose=False)
+        _record_decision(True, best["score"] >= det.MIN_CONSECUTIVE)
         _require(best["score"] == n_packets,
                  f"cas {case + 1}/{N_CASES} : chaîne={best['score']}, "
                  f"attendu={n_packets}")
@@ -209,6 +257,7 @@ def test_non_dvbs_qpsk_cases():
         symbols = sim.add_noise(symbols, snr_db=8.0)
 
         best = det.detect_symbols(symbols, verbose=False)
+        _record_decision(False, best["score"] >= det.MIN_CONSECUTIVE)
         _require(best["score"] < det.MIN_CONSECUTIVE,
                  f"cas {case + 1}/{N_CASES} : faux positif QPSK non DVB-S "
                  f"(score={best['score']}, phase={phase}, shift={shift})")
@@ -239,7 +288,9 @@ def test_end_to_end_cli():
 
     # --- Cas valide ---
     result = _run_detector(VALID)
-    if "Flux MPEG-TS DÉTECTÉ" not in result.stdout:
+    detected = "Flux MPEG-TS DÉTECTÉ" in result.stdout
+    _record_decision(True, detected)
+    if not detected:
         raise AssertionError(f"flux valide non détecté :\n{result.stdout}")
     if "Vérification sync 0x47 : OK" not in result.stdout:
         raise AssertionError(f"sync invalide après extraction :\n{result.stdout}")
@@ -256,7 +307,9 @@ def test_end_to_end_cli():
 
     # --- Cas invalide ---
     result = _run_detector(INVALID)
-    if "Flux MPEG-TS DÉTECTÉ" in result.stdout:
+    detected = "Flux MPEG-TS DÉTECTÉ" in result.stdout
+    _record_decision(False, detected)
+    if detected:
         raise AssertionError(
             f"faux positif sur données aléatoires :\n{result.stdout}"
         )
@@ -280,6 +333,7 @@ def run_tests():
          test_non_dvbs_qpsk_cases, N_CASES),
         ("bout en bout CLI (valide + invalide)", test_end_to_end_cli, None),
     ]
+    _reset_confusion()
     passed = 0
     for name, fn, cases in tests:
         print(f"\n--- {name} ---")
@@ -291,6 +345,7 @@ def run_tests():
         except Exception as exc:
             print(f"❌ ÉCHEC : {exc}")
     print(f"\nRésumé : {passed}/{len(tests)} tests réussis")
+    _print_confusion_matrix()
     return passed == len(tests)
 
 

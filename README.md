@@ -116,6 +116,11 @@ Chaque type de décodeur est testé sur **10 cas** aléatoires déterministes :
 S’y ajoute le bout en bout via la CLI : détection du fichier valide, égalité
 octet-à-octet avec le TS source, et rejet du fichier invalide.
 
+Le script termine par une **matrice de confusion** de la détection (DVB-S
+présent / absent) agrégée sur les 22 cas de détection : 10 signaux DVB-S
+synthétiques, 10 QPSK non DVB-S, plus les fixtures valide et invalide. Elle
+affiche TP, TN, FP, FN, l’exactitude, la précision et le rappel.
+
 ## Notes
 
 - Le flush de 2244 octets (`12 × 11 × 17`) est nécessaire en émission **et** en
